@@ -58,6 +58,9 @@ fn prepare_append_transition(
         last_result: "committed".into(),
         last_expected_generation: new_gen - 1,
         last_added_bytes: Some(new_plain.len() as u64),
+        format_version: 2,
+        committed_offset: 0,
+        tail_chain: String::new(),
     };
     let new_state_env = encrypt_envelope(
         &store.master_for_test(),
@@ -85,6 +88,11 @@ fn prepare_append_transition(
         new_state_exists: true,
         new_log_sha256: Some(new_log_sha),
         new_state_sha256: Some(new_state_sha),
+        old_offset: 0,
+        new_offset: 0,
+        old_tail_chain: None,
+        new_tail_chain: None,
+        new_record_sha256: None,
     };
     let intent_env = encrypt_envelope(
         &store.master_for_test(),
@@ -252,6 +260,9 @@ fn recovery_empty_to_empty_refresh_updates_state_only() {
         last_result: "committed".into(),
         last_expected_generation: 2,
         last_added_bytes: None,
+        format_version: 3,
+        committed_offset: 0,
+        tail_chain: hex_encode(&record_v3::ZERO_CHAIN),
     };
     let new_state_env = encrypt_envelope(
         &store.master_for_test(),
@@ -278,6 +289,11 @@ fn recovery_empty_to_empty_refresh_updates_state_only() {
         new_state_exists: true,
         new_log_sha256: Some(empty_sha),
         new_state_sha256: Some(new_state_sha),
+        old_offset: 0,
+        new_offset: 0,
+        old_tail_chain: None,
+        new_tail_chain: None,
+        new_record_sha256: None,
     };
     let intent_env = encrypt_envelope(
         &store.master_for_test(),

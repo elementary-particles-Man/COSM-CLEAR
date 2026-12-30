@@ -21,6 +21,7 @@ use std::io::{Read as IoRead, Write as IoWrite};
 use std::path::{Path, PathBuf};
 
 pub mod ipc;
+pub mod record_v3;
 
 pub const MAGIC: &[u8; 8] = b"CLEAR002";
 pub const VERSION: u16 = 2;
@@ -36,7 +37,7 @@ pub const MAX_USERS_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_CREDENTIALS: usize = 4096;
 pub const MAX_LOGS: usize = 4096;
 pub const MAX_ZSTD_WINDOW: u64 = 64 * 1024 * 1024;
-pub const DEFAULT_MEMORY_BUDGET: usize = 6 * 1024 * 1024 * 1024;
+/// Rev.4 §6: 6 GiB processing budget proposal is withdrawn.
 pub const MAX_ID_BYTES: usize = 1024;
 
 /// Whether durable ACK is established on the current OS (Rev.3 §5).
@@ -153,6 +154,12 @@ impl CanonicalId {
         root.join("logs")
             .join(self.dir())
             .join(format!(".tmp-{}-state-{}", self.hex(), generation))
+    }
+
+    pub fn tmp_rec_path(&self, root: &Path, generation: u64) -> PathBuf {
+        root.join("logs")
+            .join(self.dir())
+            .join(format!(".tmp-{}-rec-{}", self.hex(), generation))
     }
 
     pub fn tmp_intent_path(&self, root: &Path) -> PathBuf {
@@ -844,6 +851,12 @@ pub struct LogState {
     pub last_expected_generation: u64,
     #[serde(default)]
     pub last_added_bytes: Option<u64>,
+    #[serde(default)]
+    pub format_version: u16,
+    #[serde(default)]
+    pub committed_offset: u64,
+    #[serde(default)]
+    pub tail_chain: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -883,7 +896,7 @@ pub struct UsersFile {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IntentRecord {
-    pub kind: String, // "append", "refresh", or "users"
+    pub kind: String, // "append", "append_v3", "refresh", or "users"
     pub operation_id: String,
     pub subject: String,
     pub old_generation: u64,
@@ -896,6 +909,16 @@ pub struct IntentRecord {
     pub new_state_exists: bool,
     pub new_log_sha256: Option<String>,
     pub new_state_sha256: Option<String>,
+    #[serde(default)]
+    pub old_offset: u64,
+    #[serde(default)]
+    pub new_offset: u64,
+    #[serde(default)]
+    pub old_tail_chain: Option<String>,
+    #[serde(default)]
+    pub new_tail_chain: Option<String>,
+    #[serde(default)]
+    pub new_record_sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1459,9 +1482,12 @@ impl ClearStore {
             return Err(ClearError::Integrity);
         }
         let state = self.read_state(id)?.ok_or(ClearError::NotFound)?;
-        let bytes = self.read_log(id).map_err(|_| ClearError::Integrity)?;
+        let log_path = id.log_path(&self.root);
         if state.state == "EMPTY" {
-            if !bytes.is_empty() {
+            let len = fs::metadata(&log_path)
+                .map_err(|_| ClearError::Integrity)?
+                .len();
+            if len != 0 {
                 return Err(ClearError::Integrity);
             }
             if state.ciphertext_sha256 != hex_encode(&sha256(&[])) {
@@ -1469,7 +1495,47 @@ impl ClearStore {
             }
             return Ok((state, Some(Vec::new())));
         }
-        if state.state != "NORMAL" || bytes.is_empty() {
+        if state.state != "NORMAL" {
+            return Err(ClearError::Integrity);
+        }
+        // Rev.4 CLEAR003 append-only chain path (O(single record) memory)
+        if state.format_version == record_v3::VERSION_V3 {
+            let tail_vec = hex_decode(&state.tail_chain).map_err(|_| ClearError::Integrity)?;
+            if tail_vec.len() != 32 {
+                return Err(ClearError::Integrity);
+            }
+            let mut tail = [0u8; 32];
+            tail.copy_from_slice(&tail_vec);
+            if expand_zstd {
+                let mut out = Vec::new();
+                record_v3::stream_export_chain_file(
+                    &self.master,
+                    &self.instance,
+                    &id.bytes(),
+                    &log_path,
+                    state.committed_offset,
+                    state.generation,
+                    &tail,
+                    &mut out,
+                )?;
+                return Ok((state, Some(out)));
+            } else {
+                record_v3::verify_chain_file(
+                    &self.master,
+                    &self.instance,
+                    &id.bytes(),
+                    &log_path,
+                    state.committed_offset,
+                    state.generation,
+                    &tail,
+                    false,
+                )?;
+                return Ok((state, None));
+            }
+        }
+        // Legacy CLEAR002 read-only path (preserved without automatic migration)
+        let bytes = self.read_log(id).map_err(|_| ClearError::Integrity)?;
+        if bytes.is_empty() {
             return Err(ClearError::Integrity);
         }
         let actual_sha = hex_encode(&sha256(&bytes));
@@ -1499,6 +1565,27 @@ impl ClearStore {
     }
 
     fn verify_log_state(&self, id: &CanonicalId) -> Result<LogState, ClearError> {
+        self.check_not_quarantined(id)?;
+        let state = self.read_state(id)?.ok_or(ClearError::NotFound)?;
+        if state.format_version == record_v3::VERSION_V3 && state.state == "NORMAL" {
+            let tail_vec = hex_decode(&state.tail_chain).map_err(|_| ClearError::Integrity)?;
+            if tail_vec.len() != 32 {
+                return Err(ClearError::Integrity);
+            }
+            let mut tail = [0u8; 32];
+            tail.copy_from_slice(&tail_vec);
+            record_v3::verify_chain_file(
+                &self.master,
+                &self.instance,
+                &id.bytes(),
+                &id.log_path(&self.root),
+                state.committed_offset,
+                state.generation,
+                &tail,
+                true,
+            )?;
+            return Ok(state);
+        }
         let (state, mut content) = self.verify_log_state_internal(id, true)?;
         if let Some(ref mut c) = content {
             zeroize_bytes(c);
@@ -1565,15 +1652,18 @@ impl ClearStore {
             }
         }
 
-        let (old_state, old_content, old_log_sha, old_state_sha) = if state_exists || log_exists {
+        let (old_state, old_state_sha, old_offset, prev_chain) = if state_exists || log_exists {
             if !state_exists || !log_exists {
                 return Err(ClearError::Integrity);
+            }
+            // Mixing CLEAR002 and CLEAR003 is strictly forbidden (Rev.4 §3).
+            if record_v3::is_legacy_v2_file(&log_path) {
+                return Err(ClearError::InvalidState);
             }
             let raw_state = fs::read(&state_path).map_err(|e| ClearError::Io(e.to_string()))?;
             let state_sha = hex_encode(&sha256(&raw_state));
             let state = self.read_state_from_bytes(id, &raw_state)?;
 
-            // ALREADY_COMMITTED check before STALE check only if matching exact expected_generation
             if state.last_operation_id == operation_id
                 && state.last_subject == subject
                 && state.last_kind == "append"
@@ -1585,12 +1675,37 @@ impl ClearStore {
             if state.generation != expected_generation {
                 return Err(ClearError::Stale);
             }
-            let (_, content_opt) = self.verify_log_state_internal(id, true)?;
-            let content = content_opt.unwrap_or_default();
-            let log_sha = state.ciphertext_sha256.clone();
-            (Some(state), content, Some(log_sha), Some(state_sha))
+            if state.state == "EMPTY" {
+                let len = fs::metadata(&log_path)
+                    .map_err(|_| ClearError::Integrity)?
+                    .len();
+                if len != 0 {
+                    return Err(ClearError::Integrity);
+                }
+                (Some(state), Some(state_sha), 0u64, record_v3::ZERO_CHAIN)
+            } else if state.format_version == record_v3::VERSION_V3 && state.state == "NORMAL" {
+                // Rev.4 §4: Do NOT re-read/re-hash/recompress the entire log on append.
+                // Check only committed tail offset match and authenticated tail chain.
+                let len = fs::metadata(&log_path)
+                    .map_err(|_| ClearError::Integrity)?
+                    .len();
+                if len != state.committed_offset {
+                    return Err(ClearError::Integrity);
+                }
+                let tv = hex_decode(&state.tail_chain).map_err(|_| ClearError::Integrity)?;
+                if tv.len() != 32 {
+                    return Err(ClearError::Integrity);
+                }
+                let mut chain = [0u8; 32];
+                chain.copy_from_slice(&tv);
+                let off = state.committed_offset;
+                (Some(state), Some(state_sha), off, chain)
+            } else {
+                // Legacy CLEAR002 or unknown state cannot be appended with CLEAR003.
+                return Err(ClearError::InvalidState);
+            }
         } else {
-            (None, Vec::new(), None, None)
+            (None, None, 0u64, record_v3::ZERO_CHAIN)
         };
 
         let old_generation = old_state.as_ref().map(|s| s.generation).unwrap_or(0);
@@ -1598,93 +1713,109 @@ impl ClearStore {
             .checked_add(1)
             .ok_or(ClearError::Capacity)?;
 
-        let total_len = old_content
-            .len()
-            .checked_add(input.len())
-            .ok_or(ClearError::Capacity)?;
-        if total_len > MAX_LOG {
-            return Err(ClearError::Capacity);
-        }
-
-        let mut new_content = old_content;
-        new_content.extend_from_slice(input);
-
-        let envelope = encrypt_envelope(
+        let (rec_bytes, new_chain) = record_v3::seal_record_v3(
             &self.master,
             &self.instance,
             new_generation,
-            Purpose::Log,
             &id.bytes(),
-            &new_content,
-            true,
+            &prev_chain,
+            input,
         )?;
-        zeroize_bytes(&mut new_content);
-
-        if envelope.len() as u64 > MAX_SEALED_LOG {
+        let new_offset = old_offset
+            .checked_add(rec_bytes.len() as u64)
+            .ok_or(ClearError::Capacity)?;
+        if new_offset > MAX_SEALED_LOG {
             return Err(ClearError::Capacity);
         }
 
-        let new_log_sha = hex_encode(&sha256(&envelope));
+        let new_rec_sha = hex_encode(&sha256(&rec_bytes));
+        let new_tail_chain_hex = hex_encode(&new_chain);
+        let old_tail_chain_hex = old_state
+            .as_ref()
+            .filter(|s| s.state == "NORMAL")
+            .map(|_| hex_encode(&prev_chain));
+
         let new_state = LogState {
             kind: id.kind.as_str().to_string(),
             name: String::from_utf8_lossy(&id.name).into_owned(),
             generation: new_generation,
             state: "NORMAL".into(),
-            ciphertext_sha256: new_log_sha.clone(),
+            ciphertext_sha256: String::new(), // Rev.4: whole-file hash recomputation abolished on append
             last_operation_id: operation_id.to_string(),
             last_subject: subject.to_string(),
             last_kind: "append".into(),
             last_result: "committed".into(),
             last_expected_generation: expected_generation,
             last_added_bytes: Some(input.len() as u64),
+            format_version: record_v3::VERSION_V3,
+            committed_offset: new_offset,
+            tail_chain: new_tail_chain_hex.clone(),
         };
         let new_state_env = self.build_state_envelope(id, &new_state)?;
         let new_state_sha = hex_encode(&sha256(&new_state_env));
 
         let dir = log_path.parent().unwrap();
         fs::create_dir_all(dir).map_err(|e| ClearError::Io(e.to_string()))?;
-        let log_tmp = id.tmp_log_path(&self.root, new_generation);
+        let rec_tmp = id.tmp_rec_path(&self.root, new_generation);
         let state_tmp = id.tmp_state_path(&self.root, new_generation);
 
-        if let Err(e) = create_file_excl(&log_tmp, &envelope) {
-            let _ = fs::remove_file(&log_tmp);
+        if let Err(e) = create_file_excl(&rec_tmp, &rec_bytes) {
+            let _ = fs::remove_file(&rec_tmp);
             return Err(e);
         }
         if let Err(e) = create_file_excl(&state_tmp, &new_state_env) {
-            let _ = fs::remove_file(&log_tmp);
+            let _ = fs::remove_file(&rec_tmp);
             let _ = fs::remove_file(&state_tmp);
             return Err(e);
         }
         if let Err(e) = fsync_dir(dir) {
-            let _ = fs::remove_file(&log_tmp);
+            let _ = fs::remove_file(&rec_tmp);
             let _ = fs::remove_file(&state_tmp);
             return Err(e);
         }
 
         let intent = IntentRecord {
-            kind: "append".into(),
+            kind: "append_v3".into(),
             operation_id: operation_id.to_string(),
             subject: subject.to_string(),
             old_generation,
             new_generation,
             old_log_exists: log_exists,
             old_state_exists: state_exists,
-            old_log_sha256: old_log_sha,
+            old_log_sha256: None,
             old_state_sha256: old_state_sha,
             new_log_exists: true,
             new_state_exists: true,
-            new_log_sha256: Some(new_log_sha),
+            new_log_sha256: None,
             new_state_sha256: Some(new_state_sha),
+            old_offset,
+            new_offset,
+            old_tail_chain: old_tail_chain_hex,
+            new_tail_chain: Some(new_tail_chain_hex),
+            new_record_sha256: Some(new_rec_sha),
         };
         self.publish_intent(id, &intent)?;
 
-        // Post-intent-publish phase: every failure returns UnknownCommit.
-        atomic_replace(&log_tmp, &log_path)
-            .map_err(|e| ClearError::UnknownCommit(format!("log replace: {:?}", e)))?;
-        fsync_file(&log_path)
-            .map_err(|e| ClearError::UnknownCommit(format!("log fsync: {:?}", e)))?;
-        fsync_dir(dir)
-            .map_err(|e| ClearError::UnknownCommit(format!("log dir fsync: {:?}", e)))?;
+        // Post-intent-publish phase: append ONLY the new record at old_offset.
+        // Existing committed prefix bytes [0..old_offset] are NEVER rewritten.
+        {
+            use std::io::Seek;
+            let mut f = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .open(&log_path)
+                .map_err(|e| ClearError::UnknownCommit(format!("log open: {:?}", e)))?;
+            f.seek(std::io::SeekFrom::Start(old_offset))
+                .map_err(|e| ClearError::UnknownCommit(format!("log seek: {:?}", e)))?;
+            f.write_all(&rec_bytes)
+                .map_err(|e| ClearError::UnknownCommit(format!("log append: {:?}", e)))?;
+            f.sync_all()
+                .map_err(|e| ClearError::UnknownCommit(format!("log sync: {:?}", e)))?;
+        }
+        if !log_exists {
+            fsync_dir(dir)
+                .map_err(|e| ClearError::UnknownCommit(format!("log create dir fsync: {:?}", e)))?;
+        }
         atomic_replace(&state_tmp, &state_path)
             .map_err(|e| ClearError::UnknownCommit(format!("state replace: {:?}", e)))?;
         fsync_file(&state_path)
@@ -1693,6 +1824,7 @@ impl ClearStore {
             .map_err(|e| ClearError::UnknownCommit(format!("state dir fsync: {:?}", e)))?;
         remove_file_strict(&id.intent_path(&self.root))
             .map_err(|e| ClearError::UnknownCommit(format!("intent remove: {:?}", e)))?;
+        let _ = fs::remove_file(&rec_tmp);
         fsync_dir(dir)
             .map_err(|e| ClearError::UnknownCommit(format!("intent remove dir fsync: {:?}", e)))?;
 
@@ -1760,6 +1892,9 @@ impl ClearStore {
             last_result: "committed".into(),
             last_expected_generation: expected_generation,
             last_added_bytes: None,
+            format_version: record_v3::VERSION_V3,
+            committed_offset: 0,
+            tail_chain: hex_encode(&record_v3::ZERO_CHAIN),
         };
         let new_state_env = self.build_state_envelope(id, &new_state)?;
         let new_state_sha = hex_encode(&sha256(&new_state_env));
@@ -1797,6 +1932,11 @@ impl ClearStore {
             new_state_exists: true,
             new_log_sha256: Some(empty_sha),
             new_state_sha256: Some(new_state_sha),
+            old_offset: old_state.committed_offset,
+            new_offset: 0,
+            old_tail_chain: None,
+            new_tail_chain: None,
+            new_record_sha256: None,
         };
         self.publish_intent(id, &intent)?;
 
@@ -1977,11 +2117,16 @@ impl ClearStore {
             }
         };
         if info.generation != intent.new_generation
-            || (intent.kind != "append" && intent.kind != "refresh")
+            || (intent.kind != "append" && intent.kind != "append_v3" && intent.kind != "refresh")
         {
             self.mark_quarantined(id, "intent header mismatch")?;
             report.quarantined.push(id.hex());
             return Ok(());
+        }
+
+        // Rev.4 §5 append_v3 partial-append recovery
+        if intent.kind == "append_v3" {
+            return self.recover_append_v3_intent(id, &intent, report);
         }
 
         let cur_log_exists = log_path.exists();
@@ -2087,6 +2232,203 @@ impl ClearStore {
             self.mark_quarantined(id, reason)?;
             report.quarantined.push(id.hex());
         }
+        Ok(())
+    }
+
+    fn recover_append_v3_intent(
+        &self,
+        id: &CanonicalId,
+        intent: &IntentRecord,
+        report: &mut RecoveryReport,
+    ) -> Result<(), ClearError> {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let intent_path = id.intent_path(&self.root);
+        let log_path = id.log_path(&self.root);
+        let state_path = id.state_path(&self.root);
+        let rec_tmp = id.tmp_rec_path(&self.root, intent.new_generation);
+        let state_tmp = id.tmp_state_path(&self.root, intent.new_generation);
+        let dir = log_path.parent().unwrap();
+
+        let cur_len = if log_path.exists() {
+            fs::metadata(&log_path)
+                .map_err(|e| ClearError::Io(e.to_string()))?
+                .len()
+        } else {
+            0
+        };
+        let cur_state_exists = state_path.exists();
+        let cur_state_sha = sha256_file(&state_path)?;
+        let state_matches_old =
+            cur_state_exists == intent.old_state_exists && cur_state_sha == intent.old_state_sha256;
+        let state_matches_new =
+            cur_state_exists == intent.new_state_exists && cur_state_sha == intent.new_state_sha256;
+
+        let verify_tmp_state = || -> Result<(), ClearError> {
+            let raw = fs::read(&state_tmp).map_err(|_| ClearError::Integrity)?;
+            if Some(hex_encode(&sha256(&raw))) != intent.new_state_sha256 {
+                return Err(ClearError::Integrity);
+            }
+            let st = self.read_state_from_bytes(id, &raw)?;
+            if st.generation != intent.new_generation || st.committed_offset != intent.new_offset {
+                return Err(ClearError::Integrity);
+            }
+            Ok(())
+        };
+        let load_verified_stage_rec = || -> Result<Vec<u8>, ClearError> {
+            let bytes = fs::read(&rec_tmp).map_err(|_| ClearError::Integrity)?;
+            if Some(hex_encode(&sha256(&bytes))) != intent.new_record_sha256 {
+                return Err(ClearError::Integrity);
+            }
+            let expected_len = intent
+                .new_offset
+                .checked_sub(intent.old_offset)
+                .ok_or(ClearError::Integrity)?;
+            if bytes.len() as u64 != expected_len {
+                return Err(ClearError::Integrity);
+            }
+            Ok(bytes)
+        };
+        let verify_tail_matches_intent = || -> Result<(), ClearError> {
+            if cur_len != intent.new_offset || intent.new_offset < intent.old_offset {
+                return Err(ClearError::Integrity);
+            }
+            let rec_len = (intent.new_offset - intent.old_offset) as usize;
+            let mut f = File::open(&log_path).map_err(|_| ClearError::Integrity)?;
+            f.seek(SeekFrom::Start(intent.old_offset))
+                .map_err(|_| ClearError::Integrity)?;
+            let mut tail = vec![0u8; rec_len];
+            f.read_exact(&mut tail).map_err(|_| ClearError::Integrity)?;
+            if Some(hex_encode(&sha256(&tail))) != intent.new_record_sha256 {
+                return Err(ClearError::Integrity);
+            }
+            Ok(())
+        };
+
+        // Committed prefix missing/truncated => Quarantine (never overwrite prefix)
+        if cur_len < intent.old_offset {
+            self.mark_quarantined(id, "rev4 recovery: committed prefix truncated")?;
+            report.quarantined.push(id.hex());
+            return Ok(());
+        }
+
+        if state_matches_new {
+            if cur_len == intent.new_offset && verify_tail_matches_intent().is_ok() {
+                fsync_file(&log_path)?;
+                fsync_file(&state_path)?;
+                fsync_dir(dir)?;
+                remove_file_strict(&intent_path)?;
+                let _ = fs::remove_file(&rec_tmp);
+                let _ = fs::remove_file(&state_tmp);
+                fsync_dir(dir)?;
+                report.committed.push(id.hex());
+            } else {
+                self.mark_quarantined(id, "rev4 recovery: new state with missing/corrupt tail")?;
+                report.quarantined.push(id.hex());
+            }
+            return Ok(());
+        }
+
+        if state_matches_old {
+            if cur_len == intent.new_offset {
+                // (old state, complete new tail): advance control
+                if verify_tail_matches_intent().is_err() || verify_tmp_state().is_err() {
+                    self.mark_quarantined(id, "rev4 recovery: complete tail or tmp state mismatch")?;
+                    report.quarantined.push(id.hex());
+                    return Ok(());
+                }
+                fsync_file(&log_path)?;
+                fsync_dir(dir)?;
+                atomic_replace(&state_tmp, &state_path)?;
+                fsync_file(&state_path)?;
+                fsync_dir(dir)?;
+                remove_file_strict(&intent_path)?;
+                let _ = fs::remove_file(&rec_tmp);
+                fsync_dir(dir)?;
+                report.committed.push(id.hex());
+                return Ok(());
+            }
+            if cur_len == intent.old_offset {
+                // (old state, old tail): append verified stage record from old_offset
+                let Ok(rec_bytes) = load_verified_stage_rec() else {
+                    self.mark_quarantined(id, "rev4 recovery: staged record missing/corrupt")?;
+                    report.quarantined.push(id.hex());
+                    return Ok(());
+                };
+                if verify_tmp_state().is_err() {
+                    self.mark_quarantined(id, "rev4 recovery: tmp state missing/corrupt")?;
+                    report.quarantined.push(id.hex());
+                    return Ok(());
+                }
+                let mut f = OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .open(&log_path)
+                    .map_err(|e| ClearError::Io(e.to_string()))?;
+                f.seek(SeekFrom::Start(intent.old_offset))
+                    .map_err(|e| ClearError::Io(e.to_string()))?;
+                f.write_all(&rec_bytes)
+                    .map_err(|e| ClearError::Io(e.to_string()))?;
+                f.sync_all().map_err(|e| ClearError::Io(e.to_string()))?;
+                fsync_dir(dir)?;
+                atomic_replace(&state_tmp, &state_path)?;
+                fsync_file(&state_path)?;
+                fsync_dir(dir)?;
+                remove_file_strict(&intent_path)?;
+                let _ = fs::remove_file(&rec_tmp);
+                fsync_dir(dir)?;
+                report.committed.push(id.hex());
+                return Ok(());
+            }
+            if cur_len > intent.old_offset && cur_len < intent.new_offset {
+                // (old state, partial tail): truncate ONLY uncommitted suffix if it matches stage prefix
+                let Ok(rec_bytes) = load_verified_stage_rec() else {
+                    self.mark_quarantined(id, "rev4 recovery: partial tail without valid stage")?;
+                    report.quarantined.push(id.hex());
+                    return Ok(());
+                };
+                if verify_tmp_state().is_err() {
+                    self.mark_quarantined(id, "rev4 recovery: partial tail tmp state invalid")?;
+                    report.quarantined.push(id.hex());
+                    return Ok(());
+                }
+                let partial_len = (cur_len - intent.old_offset) as usize;
+                let mut f = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&log_path)
+                    .map_err(|e| ClearError::Io(e.to_string()))?;
+                f.seek(SeekFrom::Start(intent.old_offset))
+                    .map_err(|e| ClearError::Io(e.to_string()))?;
+                let mut partial = vec![0u8; partial_len];
+                f.read_exact(&mut partial)
+                    .map_err(|e| ClearError::Io(e.to_string()))?;
+                if !constant_time_eq(&partial, &rec_bytes[..partial_len]) {
+                    self.mark_quarantined(id, "rev4 recovery: partial suffix does not match intent")?;
+                    report.quarantined.push(id.hex());
+                    return Ok(());
+                }
+                // Roll back ONLY uncommitted suffix; committed prefix [0..old_offset] untouched.
+                f.set_len(intent.old_offset)
+                    .map_err(|e| ClearError::Io(e.to_string()))?;
+                f.seek(SeekFrom::Start(intent.old_offset))
+                    .map_err(|e| ClearError::Io(e.to_string()))?;
+                f.write_all(&rec_bytes)
+                    .map_err(|e| ClearError::Io(e.to_string()))?;
+                f.sync_all().map_err(|e| ClearError::Io(e.to_string()))?;
+                fsync_dir(dir)?;
+                atomic_replace(&state_tmp, &state_path)?;
+                fsync_file(&state_path)?;
+                fsync_dir(dir)?;
+                remove_file_strict(&intent_path)?;
+                let _ = fs::remove_file(&rec_tmp);
+                fsync_dir(dir)?;
+                report.committed.push(id.hex());
+                return Ok(());
+            }
+        }
+
+        self.mark_quarantined(id, "rev4 recovery: inconsistent state/offset")?;
+        report.quarantined.push(id.hex());
         Ok(())
     }
 
@@ -2261,6 +2603,11 @@ impl ClearStore {
             new_state_exists: true,
             new_log_sha256: None,
             new_state_sha256: Some(new_sha),
+            old_offset: 0,
+            new_offset: 0,
+            old_tail_chain: None,
+            new_tail_chain: None,
+            new_record_sha256: None,
         };
         let intent_json =
             serde_json::to_vec(&intent).map_err(|_| ClearError::Io("serialize".into()))?;
