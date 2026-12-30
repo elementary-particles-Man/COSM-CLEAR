@@ -133,6 +133,7 @@ fn rev4_legacy_clear002_preserved_and_mixing_forbidden() {
         format_version: 2,
         committed_offset: 0,
         tail_chain: String::new(),
+        cumulative_expanded_bytes: 0,
     };
     let state_env = encrypt_envelope(
         &store.master_for_test(),
@@ -195,6 +196,7 @@ fn setup_v3_intent(
         format_version: 3,
         committed_offset: new_offset,
         tail_chain: hex_encode(&new_chain),
+        cumulative_expanded_bytes: new_payload.len() as u64,
     };
     let state_env = encrypt_envelope(
         &store.master_for_test(),

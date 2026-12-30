@@ -61,6 +61,7 @@ fn prepare_append_transition(
         format_version: 2,
         committed_offset: 0,
         tail_chain: String::new(),
+        cumulative_expanded_bytes: 0,
     };
     let new_state_env = encrypt_envelope(
         &store.master_for_test(),
@@ -263,6 +264,7 @@ fn recovery_empty_to_empty_refresh_updates_state_only() {
         format_version: 3,
         committed_offset: 0,
         tail_chain: hex_encode(&record_v3::ZERO_CHAIN),
+        cumulative_expanded_bytes: 0,
     };
     let new_state_env = encrypt_envelope(
         &store.master_for_test(),

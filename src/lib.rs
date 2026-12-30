@@ -20,6 +20,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read as IoRead, Write as IoWrite};
 use std::path::{Path, PathBuf};
 
+pub mod coalesce;
 pub mod ipc;
 pub mod record_v3;
 
@@ -857,6 +858,8 @@ pub struct LogState {
     pub committed_offset: u64,
     #[serde(default)]
     pub tail_chain: String,
+    #[serde(default)]
+    pub cumulative_expanded_bytes: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1047,6 +1050,7 @@ pub struct ClearStore {
     pub root: PathBuf,
     master: [u8; 32],
     pub instance: [u8; 16],
+    dirty_unknown_commit: std::sync::Mutex<HashSet<String>>,
 }
 
 impl Drop for ClearStore {
@@ -1172,6 +1176,7 @@ impl ClearStore {
                 root: root.to_path_buf(),
                 master,
                 instance,
+                dirty_unknown_commit: std::sync::Mutex::new(HashSet::new()),
             },
             rec_pkg_bytes,
         ))
@@ -1221,6 +1226,7 @@ impl ClearStore {
             root: root.to_path_buf(),
             master,
             instance: info.instance,
+            dirty_unknown_commit: std::sync::Mutex::new(HashSet::new()),
         })
     }
 
@@ -1270,6 +1276,7 @@ impl ClearStore {
             root: root.to_path_buf(),
             master,
             instance,
+            dirty_unknown_commit: std::sync::Mutex::new(HashSet::new()),
         };
         // Must verify existing admin credential before re-wrapping.
         store.verify_credential(existing_admin_uid, existing_admin_credential, "admin")?;
@@ -1394,6 +1401,25 @@ impl ClearStore {
         Ok(kind.to_string())
     }
 
+    pub fn mark_unknown_commit(&self, id: &CanonicalId) {
+        if let Ok(mut g) = self.dirty_unknown_commit.lock() {
+            g.insert(format!("{}:{}", id.kind.as_str(), id.hex()));
+        }
+    }
+
+    pub fn check_ready_for_access(&self, id: &CanonicalId) -> Result<(), ClearError> {
+        self.check_not_quarantined(id)?;
+        let key = format!("{}:{}", id.kind.as_str(), id.hex());
+        if let Ok(g) = self.dirty_unknown_commit.lock() {
+            if g.contains(&key) {
+                return Err(ClearError::UnknownCommit(
+                    "target locked after UNKNOWN_COMMIT until recovery completes".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn check_not_quarantined(&self, id: &CanonicalId) -> Result<(), ClearError> {
         if id.quarantine_marker_path(&self.root).exists() {
             return Err(ClearError::Quarantined);
@@ -1418,7 +1444,7 @@ impl ClearStore {
         Ok(())
     }
 
-    fn build_state_envelope(&self, id: &CanonicalId, state: &LogState) -> Result<Vec<u8>, ClearError> {
+    pub(crate) fn build_state_envelope(&self, id: &CanonicalId, state: &LogState) -> Result<Vec<u8>, ClearError> {
         let json = serde_json::to_vec(state).map_err(|_| ClearError::Io("serialize".into()))?;
         if json.len() > MAX_STATE_BYTES {
             return Err(ClearError::Capacity);
@@ -1434,7 +1460,7 @@ impl ClearStore {
         )
     }
 
-    fn read_state_from_bytes(&self, id: &CanonicalId, bytes: &[u8]) -> Result<LogState, ClearError> {
+    pub(crate) fn read_state_from_bytes(&self, id: &CanonicalId, bytes: &[u8]) -> Result<LogState, ClearError> {
         let (mut plain, info) = decrypt_envelope_checked(
             &self.master,
             bytes,
@@ -1593,7 +1619,7 @@ impl ClearStore {
         Ok(state)
     }
 
-    fn publish_intent(&self, id: &CanonicalId, intent: &IntentRecord) -> Result<(), ClearError> {
+    pub(crate) fn publish_intent_no_dirsync(&self, id: &CanonicalId, intent: &IntentRecord) -> Result<(), ClearError> {
         let json = serde_json::to_vec(intent).map_err(|_| ClearError::Io("serialize".into()))?;
         let env = encrypt_envelope(
             &self.master,
@@ -1606,14 +1632,23 @@ impl ClearStore {
         )?;
         let tmp = id.tmp_intent_path(&self.root);
         let final_path = id.intent_path(&self.root);
-        let dir = final_path.parent().unwrap();
         let _ = fs::remove_file(&tmp);
         create_file_excl(&tmp, &env)?;
-        // From this point on, any failure leaves commit status unknown.
-        atomic_publish_noreplace(&tmp, &final_path)
-            .map_err(|e| ClearError::UnknownCommit(format!("intent publish: {:?}", e)))?;
-        fsync_dir(dir)
-            .map_err(|e| ClearError::UnknownCommit(format!("intent dir sync: {:?}", e)))?;
+        atomic_publish_noreplace(&tmp, &final_path).map_err(|e| {
+            self.mark_unknown_commit(id);
+            ClearError::UnknownCommit(format!("intent publish: {:?}", e))
+        })?;
+        Ok(())
+    }
+
+    fn publish_intent(&self, id: &CanonicalId, intent: &IntentRecord) -> Result<(), ClearError> {
+        self.publish_intent_no_dirsync(id, intent)?;
+        let final_path = id.intent_path(&self.root);
+        let dir = final_path.parent().unwrap();
+        fsync_dir(dir).map_err(|e| {
+            self.mark_unknown_commit(id);
+            ClearError::UnknownCommit(format!("intent dir sync: {:?}", e))
+        })?;
         Ok(())
     }
 
@@ -1625,7 +1660,7 @@ impl ClearStore {
         operation_id: &str,
         subject: &str,
     ) -> Result<Receipt, ClearError> {
-        self.check_not_quarantined(id)?;
+        self.check_ready_for_access(id)?;
         if operation_id.is_empty() {
             return Err(ClearError::InvalidArgument("empty operation_id".into()));
         }
@@ -1640,9 +1675,20 @@ impl ClearStore {
 
         if expected_generation == 0 {
             if log_exists || state_exists {
-                // Check if this is ALREADY_COMMITTED for a gen-1 create? No, expected_generation=0 means new log.
-                // Any existing log/state is either stale or integrity error.
                 if log_exists && state_exists {
+                    // A04: check ALREADY_COMMITTED BEFORE returning STALE for initial append retry.
+                    if let Ok(raw_state) = fs::read(&state_path) {
+                        if let Ok(st) = self.read_state_from_bytes(id, &raw_state) {
+                            if st.last_operation_id == operation_id
+                                && st.last_subject == subject
+                                && st.last_kind == "append"
+                                && st.last_result == "committed"
+                                && st.last_expected_generation == 0
+                            {
+                                return Err(ClearError::AlreadyCommitted);
+                            }
+                        }
+                    }
                     return Err(ClearError::Stale);
                 }
                 return Err(ClearError::Integrity);
@@ -1652,7 +1698,7 @@ impl ClearStore {
             }
         }
 
-        let (old_state, old_state_sha, old_offset, prev_chain) = if state_exists || log_exists {
+        let (old_state, old_state_sha, old_offset, old_expanded, prev_chain) = if state_exists || log_exists {
             if !state_exists || !log_exists {
                 return Err(ClearError::Integrity);
             }
@@ -1682,10 +1728,8 @@ impl ClearStore {
                 if len != 0 {
                     return Err(ClearError::Integrity);
                 }
-                (Some(state), Some(state_sha), 0u64, record_v3::ZERO_CHAIN)
+                (Some(state), Some(state_sha), 0u64, 0u64, record_v3::ZERO_CHAIN)
             } else if state.format_version == record_v3::VERSION_V3 && state.state == "NORMAL" {
-                // Rev.4 §4: Do NOT re-read/re-hash/recompress the entire log on append.
-                // Check only committed tail offset match and authenticated tail chain.
                 let len = fs::metadata(&log_path)
                     .map_err(|_| ClearError::Integrity)?
                     .len();
@@ -1699,14 +1743,22 @@ impl ClearStore {
                 let mut chain = [0u8; 32];
                 chain.copy_from_slice(&tv);
                 let off = state.committed_offset;
-                (Some(state), Some(state_sha), off, chain)
+                let exp = state.cumulative_expanded_bytes;
+                (Some(state), Some(state_sha), off, exp, chain)
             } else {
-                // Legacy CLEAR002 or unknown state cannot be appended with CLEAR003.
                 return Err(ClearError::InvalidState);
             }
         } else {
-            (None, None, 0u64, record_v3::ZERO_CHAIN)
+            (None, None, 0u64, 0u64, record_v3::ZERO_CHAIN)
         };
+
+        // A05: enforce unified cumulative expanded capacity BEFORE sealing/writing.
+        let new_expanded = old_expanded
+            .checked_add(input.len() as u64)
+            .ok_or(ClearError::Capacity)?;
+        if new_expanded > MAX_LOG as u64 {
+            return Err(ClearError::Capacity);
+        }
 
         let old_generation = old_state.as_ref().map(|s| s.generation).unwrap_or(0);
         let new_generation = old_generation
@@ -1750,6 +1802,7 @@ impl ClearStore {
             format_version: record_v3::VERSION_V3,
             committed_offset: new_offset,
             tail_chain: new_tail_chain_hex.clone(),
+            cumulative_expanded_bytes: new_expanded,
         };
         let new_state_env = self.build_state_envelope(id, &new_state)?;
         let new_state_sha = hex_encode(&sha256(&new_state_env));
@@ -1895,6 +1948,7 @@ impl ClearStore {
             format_version: record_v3::VERSION_V3,
             committed_offset: 0,
             tail_chain: hex_encode(&record_v3::ZERO_CHAIN),
+            cumulative_expanded_bytes: 0,
         };
         let new_state_env = self.build_state_envelope(id, &new_state)?;
         let new_state_sha = hex_encode(&sha256(&new_state_env));
@@ -1968,8 +2022,113 @@ impl ClearStore {
     }
 
     pub fn export(&self, id: &CanonicalId) -> Result<Vec<u8>, ClearError> {
+        self.check_ready_for_access(id)?;
         let (_, content) = self.verify_log_state_internal(id, true)?;
         Ok(content.unwrap_or_default())
+    }
+
+    /// A03: Streaming two-pass export without retaining the full plaintext log in memory.
+    /// Returns the total verified byte length written to `writer`.
+    pub fn export_to_writer<W: std::io::Write>(
+        &self,
+        id: &CanonicalId,
+        writer: &mut W,
+    ) -> Result<u64, ClearError> {
+        self.check_ready_for_access(id)?;
+        let state = self.read_state(id)?.ok_or(ClearError::NotFound)?;
+        let log_path = id.log_path(&self.root);
+        if state.state == "EMPTY" {
+            let len = fs::metadata(&log_path)
+                .map_err(|_| ClearError::Integrity)?
+                .len();
+            if len != 0 || state.ciphertext_sha256 != hex_encode(&sha256(&[])) {
+                return Err(ClearError::Integrity);
+            }
+            return Ok(0);
+        }
+        if state.format_version == record_v3::VERSION_V3 && state.state == "NORMAL" {
+            let tv = hex_decode(&state.tail_chain).map_err(|_| ClearError::Integrity)?;
+            if tv.len() != 32 {
+                return Err(ClearError::Integrity);
+            }
+            let mut tail = [0u8; 32];
+            tail.copy_from_slice(&tv);
+            return record_v3::stream_export_chain_file(
+                &self.master,
+                &self.instance,
+                &id.bytes(),
+                &log_path,
+                state.committed_offset,
+                state.generation,
+                &tail,
+                writer,
+            );
+        }
+        // Legacy CLEAR002 fallback
+        let mut data = self.export(id)?;
+        let len = data.len() as u64;
+        let res = writer.write_all(&data);
+        zeroize_bytes(&mut data);
+        res.map_err(|e| ClearError::Io(e.to_string()))?;
+        writer.flush().map_err(|e| ClearError::Io(e.to_string()))?;
+        Ok(len)
+    }
+
+    /// Pass-1 verification returning total plaintext byte length for IPC frame header.
+    pub fn verify_and_export_len(&self, id: &CanonicalId) -> Result<(u64, bool), ClearError> {
+        self.check_ready_for_access(id)?;
+        let state = self.read_state(id)?.ok_or(ClearError::NotFound)?;
+        let log_path = id.log_path(&self.root);
+        if state.state == "EMPTY" {
+            let len = fs::metadata(&log_path)
+                .map_err(|_| ClearError::Integrity)?
+                .len();
+            if len != 0 || state.ciphertext_sha256 != hex_encode(&sha256(&[])) {
+                return Err(ClearError::Integrity);
+            }
+            return Ok((0, true));
+        }
+        if state.format_version == record_v3::VERSION_V3 && state.state == "NORMAL" {
+            let tv = hex_decode(&state.tail_chain).map_err(|_| ClearError::Integrity)?;
+            if tv.len() != 32 {
+                return Err(ClearError::Integrity);
+            }
+            let mut tail = [0u8; 32];
+            tail.copy_from_slice(&tv);
+            let total = record_v3::verify_chain_file(
+                &self.master,
+                &self.instance,
+                &id.bytes(),
+                &log_path,
+                state.committed_offset,
+                state.generation,
+                &tail,
+                true,
+            )?;
+            return Ok((total, true));
+        }
+        Ok((0, false))
+    }
+
+    /// Pass-2 streaming write for a verified `CLEAR003` log.
+    pub fn stream_export_v3_verified<W: std::io::Write>(
+        &self,
+        id: &CanonicalId,
+        writer: &mut W,
+    ) -> Result<(), ClearError> {
+        let state = self.read_state(id)?.ok_or(ClearError::NotFound)?;
+        if state.state == "EMPTY" {
+            return Ok(());
+        }
+        let log_path = id.log_path(&self.root);
+        record_v3::stream_export_verified_chain_file(
+            &self.master,
+            &self.instance,
+            &id.bytes(),
+            &log_path,
+            state.committed_offset,
+            writer,
+        )
     }
 
     pub fn verify(&self, id: &CanonicalId) -> Result<(), ClearError> {
@@ -2066,6 +2225,10 @@ impl ClearStore {
             }
         }
 
+        // A07: Clear dirty unknown-commit locks only after recovery completes.
+        if let Ok(mut g) = self.dirty_unknown_commit.lock() {
+            g.clear();
+        }
         Ok(report)
     }
 

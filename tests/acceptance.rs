@@ -90,10 +90,10 @@ fn namespace_independence_and_aba_rejection() {
     assert_eq!(store.export(&mcp).unwrap(), b"mcp-data");
     assert_eq!(store.export(&proc_id).unwrap(), b"proc-data");
 
-    // ALREADY_COMMITTED for identical op+subject+expected_gen
+    // A04: exact initial append retry returns ALREADY_COMMITTED before STALE
     assert_eq!(
         store.append(&mcp, b"mcp-data", 0, "op-1", "admin"),
-        Err(ClearError::Stale)
+        Err(ClearError::AlreadyCommitted)
     );
     assert_eq!(
         store.append(&mcp, b"x", 1, "op-2", "admin").unwrap().confirmed_generation,

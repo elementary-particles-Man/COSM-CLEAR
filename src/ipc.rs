@@ -385,14 +385,33 @@ fn handle_connection<S: Read + Write>(
                     return;
                 }
             };
-            match state.store.export(&id) {
-                Ok(mut data) => {
+            match state.store.verify_and_export_len(&id) {
+                Ok((total_len, true)) => {
                     set_write_timeout(stream, Some(EXPORT_IDLE_TIMEOUT));
-                    if write_response(stream, &IpcResponse::ok_body(data.len())).is_ok() {
-                        let _ = write_frame(stream, &data);
+                    if let Ok(len_usize) = usize::try_from(total_len) {
+                        if write_response(stream, &IpcResponse::ok_body(len_usize)).is_ok() {
+                            if let Ok(frame_len) = u32::try_from(total_len) {
+                                let _ = stream.write_all(&frame_len.to_be_bytes());
+                                let _ = state.store.stream_export_v3_verified(&id, stream);
+                                let _ = stream.flush();
+                            }
+                        }
+                    } else {
+                        let _ = write_response(stream, &IpcResponse::err(ClearError::Capacity));
                     }
-                    zeroize_bytes(&mut data);
                 }
+                Ok((_, false)) => match state.store.export(&id) {
+                    Ok(mut data) => {
+                        set_write_timeout(stream, Some(EXPORT_IDLE_TIMEOUT));
+                        if write_response(stream, &IpcResponse::ok_body(data.len())).is_ok() {
+                            let _ = write_frame(stream, &data);
+                        }
+                        zeroize_bytes(&mut data);
+                    }
+                    Err(e) => {
+                        let _ = write_response(stream, &IpcResponse::err(e));
+                    }
+                },
                 Err(e) => {
                     let _ = write_response(stream, &IpcResponse::err(e));
                 }

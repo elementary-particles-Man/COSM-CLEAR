@@ -50,6 +50,8 @@ pub const VERSION_V3: u16 = 3;
 pub const FIXED_HEADER_LEN_V3: usize = 100;
 pub const TAG_LEN_V3: usize = 16;
 pub const ZERO_CHAIN: [u8; 32] = [0u8; 32];
+/// Single-record ceiling aligned with MAX_APPEND + header/tag/Zstd overhead (A01).
+pub const MAX_SINGLE_RECORD_V3: usize = 64 * 1024 * 1024 + 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecordV3Header {
@@ -216,8 +218,10 @@ pub fn open_record_v3(
     }
     let chain = sha256(record_bytes);
     if expand_zstd {
-        let decompressed = decompress(&plain, hdr.expanded_len)?;
+        // A02: Always zeroize decrypted compressed buffer even if decompression fails.
+        let res = decompress(&plain, hdr.expanded_len);
         zeroize_bytes(&mut plain);
+        let decompressed = res?;
         Ok((Some(decompressed), hdr, chain))
     } else {
         zeroize_bytes(&mut plain);
@@ -226,14 +230,31 @@ pub fn open_record_v3(
 }
 
 /// Read one `CLEAR003` record starting at `offset` without loading the entire file.
-pub fn read_record_at(file: &mut File, offset: u64) -> Result<Vec<u8>, ClearError> {
+/// A01: checks file remaining length, MAX_SINGLE_RECORD_V3, and fallible allocation
+/// BEFORE allocating from unauthenticated header lengths.
+pub fn read_record_at(file: &mut File, offset: u64, file_len: u64) -> Result<Vec<u8>, ClearError> {
+    let remaining = file_len
+        .checked_sub(offset)
+        .ok_or(ClearError::Integrity)?;
+    if remaining < (FIXED_HEADER_LEN_V3 + TAG_LEN_V3) as u64 {
+        return Err(ClearError::Integrity);
+    }
     file.seek(SeekFrom::Start(offset))
         .map_err(|e| ClearError::Io(e.to_string()))?;
     let mut fixed = [0u8; FIXED_HEADER_LEN_V3];
     file.read_exact(&mut fixed)
         .map_err(|_| ClearError::Integrity)?;
     let (_hdr_end, total_len) = parse_header_v3_prefix(&fixed)?;
-    let mut buf = vec![0u8; total_len];
+    if total_len > MAX_SINGLE_RECORD_V3 {
+        return Err(ClearError::Capacity);
+    }
+    if (total_len as u64) > remaining {
+        return Err(ClearError::Integrity);
+    }
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(total_len)
+        .map_err(|_| ClearError::Capacity)?;
+    buf.resize(total_len, 0);
     buf[..FIXED_HEADER_LEN_V3].copy_from_slice(&fixed);
     file.read_exact(&mut buf[FIXED_HEADER_LEN_V3..])
         .map_err(|_| ClearError::Integrity)?;
@@ -253,6 +274,11 @@ pub fn is_legacy_v2_file(path: &Path) -> bool {
 }
 
 /// Verify all `CLEAR003` records sequentially in O(single record) memory.
+/// Returns the total expanded plaintext byte length on success.
+///
+/// A06 detection timing: Same-length tampering inside an already-committed middle
+/// record is NOT scanned during O(1) normal `append`; it is detected here during
+/// `verify`, `export`, or startup chain verification.
 pub fn verify_chain_file(
     master: &[u8; 32],
     instance: &[u8; 16],
@@ -262,7 +288,7 @@ pub fn verify_chain_file(
     expected_generation: u64,
     expected_tail_chain: &[u8; 32],
     expand_zstd: bool,
-) -> Result<(), ClearError> {
+) -> Result<u64, ClearError> {
     let mut file = File::open(log_path).map_err(|_| ClearError::Integrity)?;
     let file_len = file
         .metadata()
@@ -276,7 +302,7 @@ pub fn verify_chain_file(
     let mut last_gen = 0u64;
     let mut total_expanded = 0u64;
     while offset < committed_offset {
-        let mut rec = read_record_at(&mut file, offset)?;
+        let mut rec = read_record_at(&mut file, offset, file_len)?;
         let (mut opt_plain, hdr, chain) = open_record_v3(
             master,
             &rec,
@@ -313,10 +339,10 @@ pub fn verify_chain_file(
     if !constant_time_eq(&prev_chain, expected_tail_chain) {
         return Err(ClearError::Integrity);
     }
-    Ok(())
+    Ok(total_expanded)
 }
 
-/// Two-pass streaming export (Rev.4 §5):
+/// Two-pass streaming export (Rev.4 §5 / Rev.5 A03):
 ///   Pass 1: verify every record, chain link, and tail offset without emitting bytes.
 ///   Pass 2: decrypt, decompress, and stream each record's plaintext to `writer`.
 pub fn stream_export_chain_file<W: Write>(
@@ -328,8 +354,8 @@ pub fn stream_export_chain_file<W: Write>(
     expected_generation: u64,
     expected_tail_chain: &[u8; 32],
     writer: &mut W,
-) -> Result<(), ClearError> {
-    verify_chain_file(
+) -> Result<u64, ClearError> {
+    let total_expanded = verify_chain_file(
         master,
         instance,
         id_bytes,
@@ -339,11 +365,35 @@ pub fn stream_export_chain_file<W: Write>(
         expected_tail_chain,
         true,
     )?;
+    stream_export_verified_chain_file(
+        master,
+        instance,
+        id_bytes,
+        log_path,
+        committed_offset,
+        writer,
+    )?;
+    Ok(total_expanded)
+}
+
+/// Pass 2 only (call ONLY after `verify_chain_file(..., true)` has succeeded).
+pub fn stream_export_verified_chain_file<W: Write>(
+    master: &[u8; 32],
+    instance: &[u8; 16],
+    id_bytes: &[u8],
+    log_path: &Path,
+    committed_offset: u64,
+    writer: &mut W,
+) -> Result<(), ClearError> {
     let mut file = File::open(log_path).map_err(|_| ClearError::Integrity)?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| ClearError::Io(e.to_string()))?
+        .len();
     let mut offset = 0u64;
     let mut prev_chain = ZERO_CHAIN;
     while offset < committed_offset {
-        let mut rec = read_record_at(&mut file, offset)?;
+        let mut rec = read_record_at(&mut file, offset, file_len)?;
         let (opt_plain, hdr, chain) =
             open_record_v3(master, &rec, instance, id_bytes, &prev_chain, true)?;
         zeroize_bytes(&mut rec);
