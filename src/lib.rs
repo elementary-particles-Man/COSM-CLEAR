@@ -22,7 +22,11 @@ use std::path::{Path, PathBuf};
 
 pub mod coalesce;
 pub mod ipc;
+pub mod key_guard;
+pub mod nonce_alloc;
 pub mod record_v3;
+
+pub use key_guard::ClearKeyGuard;
 
 pub const MAGIC: &[u8; 8] = b"CLEAR002";
 pub const VERSION: u16 = 2;
@@ -188,6 +192,8 @@ pub enum ClearError {
     Busy,
     Io(String),
     Random,
+    CmgUnavailable(String),
+    NonceExhausted,
 }
 
 impl ClearError {
@@ -196,7 +202,10 @@ impl ClearError {
             ClearError::InvalidId | ClearError::InvalidArgument(_) => 2,
             ClearError::AuthFailed => 3,
             ClearError::NotFound => 4,
-            ClearError::InvalidEnvelope | ClearError::Random => 5,
+            ClearError::InvalidEnvelope
+            | ClearError::Random
+            | ClearError::CmgUnavailable(_)
+            | ClearError::NonceExhausted => 5,
             ClearError::Integrity | ClearError::InvalidState | ClearError::Quarantined => 6,
             ClearError::Capacity | ClearError::Io(_) => 7,
             ClearError::UnknownCommit(_) => 8,
@@ -1048,15 +1057,10 @@ pub fn read_credential_from_stdin() -> Result<Vec<u8>, ClearError> {
 
 pub struct ClearStore {
     pub root: PathBuf,
-    master: [u8; 32],
+    key_guard: ClearKeyGuard,
+    nonce_alloc: nonce_alloc::NonceAllocator,
     pub instance: [u8; 16],
     dirty_unknown_commit: std::sync::Mutex<HashSet<String>>,
-}
-
-impl Drop for ClearStore {
-    fn drop(&mut self) {
-        zeroize_bytes(&mut self.master);
-    }
 }
 
 impl ClearStore {
@@ -1163,18 +1167,23 @@ impl ClearStore {
             return Err(ClearError::InvalidState);
         }
 
+        let key_guard = ClearKeyGuard::from_master(&mut master)?;
+        nonce_alloc::NonceAllocator::init_at(&stage, &key_guard, &instance, 1)?;
+        fsync_dir(&stage.join("keys"))?;
+
         // Atomic no-replace publish check
         if root.exists() {
-            zeroize_bytes(&mut master);
             return Err(ClearError::InvalidState);
         }
         fs::rename(&stage, root).map_err(|e| ClearError::UnknownCommit(e.to_string()))?;
         fsync_dir(parent).map_err(|e| ClearError::UnknownCommit(format!("{:?}", e)))?;
 
+        let nonce_alloc = nonce_alloc::NonceAllocator::open(root, &key_guard, &instance)?;
         Ok((
             Self {
                 root: root.to_path_buf(),
-                master,
+                key_guard,
+                nonce_alloc,
                 instance,
                 dirty_unknown_commit: std::sync::Mutex::new(HashSet::new()),
             },
@@ -1222,9 +1231,12 @@ impl ClearStore {
         let mut master = [0u8; 32];
         master.copy_from_slice(&plain);
         zeroize_bytes(&mut plain);
+        let key_guard = ClearKeyGuard::from_master(&mut master)?;
+        let nonce_alloc = nonce_alloc::NonceAllocator::open(root, &key_guard, &info.instance)?;
         Ok(Self {
             root: root.to_path_buf(),
-            master,
+            key_guard,
+            nonce_alloc,
             instance: info.instance,
             dirty_unknown_commit: std::sync::Mutex::new(HashSet::new()),
         })
@@ -1272,9 +1284,12 @@ impl ClearStore {
         master.copy_from_slice(&plain_master);
         zeroize_bytes(&mut plain_master);
 
+        let key_guard = ClearKeyGuard::from_master(&mut master)?;
+        let nonce_alloc = nonce_alloc::NonceAllocator::open(root, &key_guard, &instance)?;
         let store = Self {
             root: root.to_path_buf(),
-            master,
+            key_guard,
+            nonce_alloc,
             instance,
             dirty_unknown_commit: std::sync::Mutex::new(HashSet::new()),
         };
@@ -1282,15 +1297,17 @@ impl ClearStore {
         store.verify_credential(existing_admin_uid, existing_admin_credential, "admin")?;
 
         let mut new_wrap_key = wrap_key_from_secret(new_wrap_secret, &instance, Purpose::Wrap)?;
-        let new_wrapped = encrypt_envelope(
-            &new_wrap_key,
-            &instance,
-            1,
-            Purpose::Wrap,
-            b"master",
-            &store.master,
-            false,
-        )?;
+        let new_wrapped = store.with_key_scope(|master_key| {
+            encrypt_envelope(
+                &new_wrap_key,
+                &instance,
+                1,
+                Purpose::Wrap,
+                b"master",
+                master_key,
+                false,
+            )
+        })??;
         zeroize_bytes(&mut new_wrap_key);
 
         let keys_dir = root.join("keys");
@@ -1341,9 +1358,33 @@ impl ClearStore {
         self.root.join("control/users.quarantined")
     }
 
-    /// Test-only accessor for the master key (never exposed via CLI/IPC).
-    pub fn master_for_test(&self) -> [u8; 32] {
-        self.master
+    /// Scoped access to the CMG-protected master key (never returns raw key bytes).
+    /// Replaces the removed `master_for_test()` API (IMPLEMENT-007).
+    pub fn with_key_scope<R, F>(&self, f: F) -> Result<R, ClearError>
+    where
+        F: FnOnce(&[u8; 32]) -> R,
+    {
+        self.key_guard.with_master_key(f)
+    }
+
+    pub fn next_nonce(&self) -> Result<[u8; 12], ClearError> {
+        self.nonce_alloc.next_nonce(&self.key_guard)
+    }
+
+    pub fn key_protection_summary(&self) -> String {
+        self.key_guard.hardening_summary()
+    }
+
+    pub fn is_dump_resistant_active(&self) -> bool {
+        self.key_guard.is_dump_resistant_active()
+    }
+
+    pub fn nonce_snapshot(&self) -> (u128, u128, u64) {
+        self.nonce_alloc.snapshot()
+    }
+
+    pub fn set_nonce_reserved_for_test(&self, val: u128) -> Result<(), ClearError> {
+        self.nonce_alloc.set_reserved_for_test(&self.key_guard, val)
     }
 
     pub fn read_users(&self) -> Result<UsersFile, ClearError> {
@@ -1351,13 +1392,15 @@ impl ClearStore {
             return Err(ClearError::Quarantined);
         }
         let bytes = fs::read(self.users_path()).map_err(|_| ClearError::NotFound)?;
-        let (mut plain, info) = decrypt_envelope_checked(
-            &self.master,
-            &bytes,
-            Purpose::Users,
-            Some(&self.instance),
-            Some(b"users"),
-        )?;
+        let (mut plain, info) = self.key_guard.with_master_key(|master| {
+            decrypt_envelope_checked(
+                master,
+                &bytes,
+                Purpose::Users,
+                Some(&self.instance),
+                Some(b"users"),
+            )
+        })??;
         let users_res: Result<UsersFile, ClearError> = parse_strict_json(&plain);
         zeroize_bytes(&mut plain);
         let users = users_res?;
@@ -1449,25 +1492,29 @@ impl ClearStore {
         if json.len() > MAX_STATE_BYTES {
             return Err(ClearError::Capacity);
         }
-        encrypt_envelope(
-            &self.master,
-            &self.instance,
-            state.generation,
-            Purpose::State,
-            &id.bytes(),
-            &json,
-            false,
-        )
+        self.key_guard.with_master_key(|master| {
+            encrypt_envelope(
+                master,
+                &self.instance,
+                state.generation,
+                Purpose::State,
+                &id.bytes(),
+                &json,
+                false,
+            )
+        })?
     }
 
     pub(crate) fn read_state_from_bytes(&self, id: &CanonicalId, bytes: &[u8]) -> Result<LogState, ClearError> {
-        let (mut plain, info) = decrypt_envelope_checked(
-            &self.master,
-            bytes,
-            Purpose::State,
-            Some(&self.instance),
-            Some(&id.bytes()),
-        )?;
+        let (mut plain, info) = self.key_guard.with_master_key(|master| {
+            decrypt_envelope_checked(
+                master,
+                bytes,
+                Purpose::State,
+                Some(&self.instance),
+                Some(&id.bytes()),
+            )
+        })??;
         let res: Result<LogState, ClearError> = parse_strict_json(&plain);
         zeroize_bytes(&mut plain);
         let state = res?;
@@ -1534,28 +1581,32 @@ impl ClearStore {
             tail.copy_from_slice(&tail_vec);
             if expand_zstd {
                 let mut out = Vec::new();
-                record_v3::stream_export_chain_file(
-                    &self.master,
-                    &self.instance,
-                    &id.bytes(),
-                    &log_path,
-                    state.committed_offset,
-                    state.generation,
-                    &tail,
-                    &mut out,
-                )?;
+                self.key_guard.with_master_key(|master| {
+                    record_v3::stream_export_chain_file(
+                        master,
+                        &self.instance,
+                        &id.bytes(),
+                        &log_path,
+                        state.committed_offset,
+                        state.generation,
+                        &tail,
+                        &mut out,
+                    )
+                })??;
                 return Ok((state, Some(out)));
             } else {
-                record_v3::verify_chain_file(
-                    &self.master,
-                    &self.instance,
-                    &id.bytes(),
-                    &log_path,
-                    state.committed_offset,
-                    state.generation,
-                    &tail,
-                    false,
-                )?;
+                self.key_guard.with_master_key(|master| {
+                    record_v3::verify_chain_file(
+                        master,
+                        &self.instance,
+                        &id.bytes(),
+                        &log_path,
+                        state.committed_offset,
+                        state.generation,
+                        &tail,
+                        false,
+                    )
+                })??;
                 return Ok((state, None));
             }
         }
@@ -1568,13 +1619,15 @@ impl ClearStore {
         if !constant_time_eq(actual_sha.as_bytes(), state.ciphertext_sha256.as_bytes()) {
             return Err(ClearError::Integrity);
         }
-        let (mut plain, info) = decrypt_envelope_checked(
-            &self.master,
-            &bytes,
-            Purpose::Log,
-            Some(&self.instance),
-            Some(&id.bytes()),
-        )
+        let (mut plain, info) = self.key_guard.with_master_key(|master| {
+            decrypt_envelope_checked(
+                master,
+                &bytes,
+                Purpose::Log,
+                Some(&self.instance),
+                Some(&id.bytes()),
+            )
+        })?
         .map_err(|_| ClearError::Integrity)?;
         if info.generation != state.generation {
             zeroize_bytes(&mut plain);
@@ -1600,16 +1653,18 @@ impl ClearStore {
             }
             let mut tail = [0u8; 32];
             tail.copy_from_slice(&tail_vec);
-            record_v3::verify_chain_file(
-                &self.master,
-                &self.instance,
-                &id.bytes(),
-                &id.log_path(&self.root),
-                state.committed_offset,
-                state.generation,
-                &tail,
-                true,
-            )?;
+            self.key_guard.with_master_key(|master| {
+                record_v3::verify_chain_file(
+                    master,
+                    &self.instance,
+                    &id.bytes(),
+                    &id.log_path(&self.root),
+                    state.committed_offset,
+                    state.generation,
+                    &tail,
+                    true,
+                )
+            })??;
             return Ok(state);
         }
         let (state, mut content) = self.verify_log_state_internal(id, true)?;
@@ -1621,15 +1676,17 @@ impl ClearStore {
 
     pub(crate) fn publish_intent_no_dirsync(&self, id: &CanonicalId, intent: &IntentRecord) -> Result<(), ClearError> {
         let json = serde_json::to_vec(intent).map_err(|_| ClearError::Io("serialize".into()))?;
-        let env = encrypt_envelope(
-            &self.master,
-            &self.instance,
-            intent.new_generation,
-            Purpose::Intent,
-            &id.bytes(),
-            &json,
-            false,
-        )?;
+        let env = self.key_guard.with_master_key(|master| {
+            encrypt_envelope(
+                master,
+                &self.instance,
+                intent.new_generation,
+                Purpose::Intent,
+                &id.bytes(),
+                &json,
+                false,
+            )
+        })??;
         let tmp = id.tmp_intent_path(&self.root);
         let final_path = id.intent_path(&self.root);
         let _ = fs::remove_file(&tmp);
@@ -1765,14 +1822,18 @@ impl ClearStore {
             .checked_add(1)
             .ok_or(ClearError::Capacity)?;
 
-        let (rec_bytes, new_chain) = record_v3::seal_record_v3(
-            &self.master,
-            &self.instance,
-            new_generation,
-            &id.bytes(),
-            &prev_chain,
-            input,
-        )?;
+        let nonce = self.next_nonce()?;
+        let (rec_bytes, new_chain) = self.key_guard.with_master_key(|master| {
+            record_v3::seal_record_v3_with_nonce(
+                master,
+                &self.instance,
+                new_generation,
+                &id.bytes(),
+                &prev_chain,
+                nonce,
+                input,
+            )
+        })??;
         let new_offset = old_offset
             .checked_add(rec_bytes.len() as u64)
             .ok_or(ClearError::Capacity)?;
@@ -2053,16 +2114,18 @@ impl ClearStore {
             }
             let mut tail = [0u8; 32];
             tail.copy_from_slice(&tv);
-            return record_v3::stream_export_chain_file(
-                &self.master,
-                &self.instance,
-                &id.bytes(),
-                &log_path,
-                state.committed_offset,
-                state.generation,
-                &tail,
-                writer,
-            );
+            return self.key_guard.with_master_key(|master| {
+                record_v3::stream_export_chain_file(
+                    master,
+                    &self.instance,
+                    &id.bytes(),
+                    &log_path,
+                    state.committed_offset,
+                    state.generation,
+                    &tail,
+                    writer,
+                )
+            })?;
         }
         // Legacy CLEAR002 fallback
         let mut data = self.export(id)?;
@@ -2095,16 +2158,18 @@ impl ClearStore {
             }
             let mut tail = [0u8; 32];
             tail.copy_from_slice(&tv);
-            let total = record_v3::verify_chain_file(
-                &self.master,
-                &self.instance,
-                &id.bytes(),
-                &log_path,
-                state.committed_offset,
-                state.generation,
-                &tail,
-                true,
-            )?;
+            let total = self.key_guard.with_master_key(|master| {
+                record_v3::verify_chain_file(
+                    master,
+                    &self.instance,
+                    &id.bytes(),
+                    &log_path,
+                    state.committed_offset,
+                    state.generation,
+                    &tail,
+                    true,
+                )
+            })??;
             return Ok((total, true));
         }
         Ok((0, false))
@@ -2121,14 +2186,16 @@ impl ClearStore {
             return Ok(());
         }
         let log_path = id.log_path(&self.root);
-        record_v3::stream_export_verified_chain_file(
-            &self.master,
-            &self.instance,
-            &id.bytes(),
-            &log_path,
-            state.committed_offset,
-            writer,
-        )
+        self.key_guard.with_master_key(|master| {
+            record_v3::stream_export_verified_chain_file(
+                master,
+                &self.instance,
+                &id.bytes(),
+                &log_path,
+                state.committed_offset,
+                writer,
+            )
+        })?
     }
 
     pub fn verify(&self, id: &CanonicalId) -> Result<(), ClearError> {
@@ -2250,15 +2317,17 @@ impl ClearStore {
                 return Ok(());
             }
         };
-        let (mut plain, info) = match decrypt_envelope_checked(
-            &self.master,
-            &bytes,
-            Purpose::Intent,
-            Some(&self.instance),
-            Some(&id.bytes()),
-        ) {
-            Ok(v) => v,
-            Err(_) => {
+        let (mut plain, info) = match self.key_guard.with_master_key(|master| {
+            decrypt_envelope_checked(
+                master,
+                &bytes,
+                Purpose::Intent,
+                Some(&self.instance),
+                Some(&id.bytes()),
+            )
+        }) {
+            Ok(Ok(v)) => v,
+            _ => {
                 self.mark_quarantined(id, "intent authentication failed")?;
                 let q_intent = dir.join(format!("id-{}.intent.AES.quarantined", id.hex()));
                 let _ = fs::rename(&intent_path, &q_intent);
@@ -2647,15 +2716,17 @@ impl ClearStore {
                 return Ok(());
             }
         };
-        let (mut plain, info) = match decrypt_envelope_checked(
-            &self.master,
-            &bytes,
-            Purpose::Intent,
-            Some(&self.instance),
-            Some(b"users"),
-        ) {
-            Ok(v) => v,
-            Err(_) => {
+        let (mut plain, info) = match self.key_guard.with_master_key(|master| {
+            decrypt_envelope_checked(
+                master,
+                &bytes,
+                Purpose::Intent,
+                Some(&self.instance),
+                Some(b"users"),
+            )
+        }) {
+            Ok(Ok(v)) => v,
+            _ => {
                 let _ = self.mark_users_quarantined("users intent auth failed");
                 report.quarantined.push("control/users".into());
                 return Ok(());
@@ -2737,15 +2808,17 @@ impl ClearStore {
         if json.len() > MAX_USERS_BYTES {
             return Err(ClearError::Capacity);
         }
-        let env = encrypt_envelope(
-            &self.master,
-            &self.instance,
-            updated.generation,
-            Purpose::Users,
-            b"users",
-            &json,
-            false,
-        )?;
+        let env = self.key_guard.with_master_key(|master| {
+            encrypt_envelope(
+                master,
+                &self.instance,
+                updated.generation,
+                Purpose::Users,
+                b"users",
+                &json,
+                false,
+            )
+        })??;
         let new_sha = hex_encode(&sha256(&env));
         let tmp_users = control_dir.join(format!(".tmp-users-{}", updated.generation));
         let _ = fs::remove_file(&tmp_users);
@@ -2774,15 +2847,17 @@ impl ClearStore {
         };
         let intent_json =
             serde_json::to_vec(&intent).map_err(|_| ClearError::Io("serialize".into()))?;
-        let intent_env = encrypt_envelope(
-            &self.master,
-            &self.instance,
-            updated.generation,
-            Purpose::Intent,
-            b"users",
-            &intent_json,
-            false,
-        )?;
+        let intent_env = self.key_guard.with_master_key(|master| {
+            encrypt_envelope(
+                master,
+                &self.instance,
+                updated.generation,
+                Purpose::Intent,
+                b"users",
+                &intent_json,
+                false,
+            )
+        })??;
         let tmp_intent = control_dir.join(".tmp-users-intent");
         let _ = fs::remove_file(&tmp_intent);
         create_file_excl(&tmp_intent, &intent_env)?;
@@ -3049,14 +3124,18 @@ mod tests {
 
         // Cross-log substitution: copy alpha's envelope into beta's path
         let alpha_bytes = fs::read(id_a.log_path(&root)).unwrap();
-        assert!(decrypt_envelope_checked(
-            &store.master_for_test(),
-            &alpha_bytes,
-            Purpose::Log,
-            Some(&store.instance),
-            Some(&id_b.bytes()),
-        )
-        .is_err());
+        assert!(store
+            .with_key_scope(|master| {
+                decrypt_envelope_checked(
+                    master,
+                    &alpha_bytes,
+                    Purpose::Log,
+                    Some(&store.instance),
+                    Some(&id_b.bytes()),
+                )
+            })
+            .unwrap()
+            .is_err());
 
         // Single bit flip detected
         let mut tampered = alpha_bytes.clone();

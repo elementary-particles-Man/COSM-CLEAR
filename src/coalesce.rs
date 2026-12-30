@@ -286,15 +286,20 @@ impl CoalescingScheduler {
             (ng, ne, base_chain, base_offset)
         };
 
-        // Compress and seal IMMEDIATELY — plaintext is dropped as soon as this returns.
-        let (sealed_bytes, chain) = record_v3::seal_record_v3(
-            &store.master_for_test(),
-            &store.instance,
-            next_gen,
-            &id.bytes(),
-            &prev_chain,
-            input,
-        )?;
+        // Allocate persistent monotonic 96-bit nonce BEFORE encrypting (IMPLEMENT-007 / A08).
+        let nonce = store.next_nonce()?;
+        // Compress and seal IMMEDIATELY inside CMG key scope — plaintext is dropped as soon as this returns.
+        let (sealed_bytes, chain) = store.with_key_scope(|master| {
+            record_v3::seal_record_v3_with_nonce(
+                master,
+                &store.instance,
+                next_gen,
+                &id.bytes(),
+                &prev_chain,
+                nonce,
+                input,
+            )
+        })??;
         let sealed_len = sealed_bytes.len();
 
         // B05: Strict buffer capacity enforcement BEFORE inserting into queue.

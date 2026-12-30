@@ -77,24 +77,32 @@ fn rev4_rejects_unknown_suffix_tamper_and_cross_log_reuse() {
 
     // 3. Cross-log record reuse rejected
     let other = CanonicalId::new(Kind::Mcp, b"other").unwrap();
-    let (rec_other, _) = record_v3::seal_record_v3(
-        &store.master_for_test(),
-        &store.instance,
-        1,
-        &other.bytes(),
-        &record_v3::ZERO_CHAIN,
-        b"x",
-    )
-    .unwrap();
-    assert!(record_v3::open_record_v3(
-        &store.master_for_test(),
-        &rec_other,
-        &store.instance,
-        &id.bytes(),
-        &record_v3::ZERO_CHAIN,
-        true,
-    )
-    .is_err());
+    let (rec_other, _) = store
+        .with_key_scope(|master| {
+            record_v3::seal_record_v3(
+                master,
+                &store.instance,
+                1,
+                &other.bytes(),
+                &record_v3::ZERO_CHAIN,
+                b"x",
+            )
+        })
+        .unwrap()
+        .unwrap();
+    assert!(store
+        .with_key_scope(|master| {
+            record_v3::open_record_v3(
+                master,
+                &rec_other,
+                &store.instance,
+                &id.bytes(),
+                &record_v3::ZERO_CHAIN,
+                true,
+            )
+        })
+        .unwrap()
+        .is_err());
 
     let _ = fs::remove_dir_all(root);
 }
@@ -107,16 +115,20 @@ fn rev4_legacy_clear002_preserved_and_mixing_forbidden() {
     fs::create_dir_all(&dir).unwrap();
 
     // Synthesize a valid legacy CLEAR002 log + state
-    let v2_env = encrypt_envelope(
-        &store.master_for_test(),
-        &store.instance,
-        1,
-        Purpose::Log,
-        &id.bytes(),
-        b"legacy-payload",
-        true,
-    )
-    .unwrap();
+    let v2_env = store
+        .with_key_scope(|master| {
+            encrypt_envelope(
+                master,
+                &store.instance,
+                1,
+                Purpose::Log,
+                &id.bytes(),
+                b"legacy-payload",
+                true,
+            )
+        })
+        .unwrap()
+        .unwrap();
     fs::write(id.log_path(&root), &v2_env).unwrap();
     let v2_state = LogState {
         kind: "process".into(),
@@ -135,16 +147,20 @@ fn rev4_legacy_clear002_preserved_and_mixing_forbidden() {
         tail_chain: String::new(),
         cumulative_expanded_bytes: 0,
     };
-    let state_env = encrypt_envelope(
-        &store.master_for_test(),
-        &store.instance,
-        1,
-        Purpose::State,
-        &id.bytes(),
-        &serde_json::to_vec(&v2_state).unwrap(),
-        false,
-    )
-    .unwrap();
+    let state_env = store
+        .with_key_scope(|master| {
+            encrypt_envelope(
+                master,
+                &store.instance,
+                1,
+                Purpose::State,
+                &id.bytes(),
+                &serde_json::to_vec(&v2_state).unwrap(),
+                false,
+            )
+        })
+        .unwrap()
+        .unwrap();
     fs::write(id.state_path(&root), &state_env).unwrap();
 
     // Legacy read works
@@ -171,15 +187,19 @@ fn setup_v3_intent(
     new_payload: &[u8],
 ) -> (Vec<u8>, Vec<u8>, Vec<u8>, IntentRecord) {
     let old_state_sha = sha256_file(&id.state_path(&store.root)).unwrap();
-    let (rec_bytes, new_chain) = record_v3::seal_record_v3(
-        &store.master_for_test(),
-        &store.instance,
-        new_gen,
-        &id.bytes(),
-        &prev_chain,
-        new_payload,
-    )
-    .unwrap();
+    let (rec_bytes, new_chain) = store
+        .with_key_scope(|master| {
+            record_v3::seal_record_v3(
+                master,
+                &store.instance,
+                new_gen,
+                &id.bytes(),
+                &prev_chain,
+                new_payload,
+            )
+        })
+        .unwrap()
+        .unwrap();
     let new_offset = old_offset + rec_bytes.len() as u64;
     let new_state = LogState {
         kind: id.kind.as_str().into(),
@@ -198,16 +218,20 @@ fn setup_v3_intent(
         tail_chain: hex_encode(&new_chain),
         cumulative_expanded_bytes: new_payload.len() as u64,
     };
-    let state_env = encrypt_envelope(
-        &store.master_for_test(),
-        &store.instance,
-        new_gen,
-        Purpose::State,
-        &id.bytes(),
-        &serde_json::to_vec(&new_state).unwrap(),
-        false,
-    )
-    .unwrap();
+    let state_env = store
+        .with_key_scope(|master| {
+            encrypt_envelope(
+                master,
+                &store.instance,
+                new_gen,
+                Purpose::State,
+                &id.bytes(),
+                &serde_json::to_vec(&new_state).unwrap(),
+                false,
+            )
+        })
+        .unwrap()
+        .unwrap();
     let intent = IntentRecord {
         kind: "append_v3".into(),
         operation_id: format!("op-{}", new_gen),
@@ -228,16 +252,20 @@ fn setup_v3_intent(
         new_tail_chain: Some(hex_encode(&new_chain)),
         new_record_sha256: Some(hex_encode(&sha256(&rec_bytes))),
     };
-    let intent_env = encrypt_envelope(
-        &store.master_for_test(),
-        &store.instance,
-        new_gen,
-        Purpose::Intent,
-        &id.bytes(),
-        &serde_json::to_vec(&intent).unwrap(),
-        false,
-    )
-    .unwrap();
+    let intent_env = store
+        .with_key_scope(|master| {
+            encrypt_envelope(
+                master,
+                &store.instance,
+                new_gen,
+                Purpose::Intent,
+                &id.bytes(),
+                &serde_json::to_vec(&intent).unwrap(),
+                false,
+            )
+        })
+        .unwrap()
+        .unwrap();
     (rec_bytes, state_env, intent_env, intent)
 }
 

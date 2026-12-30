@@ -133,14 +133,15 @@ pub fn parse_header_v3(bytes: &[u8]) -> Result<RecordV3Header, ClearError> {
     })
 }
 
-/// Compress ONLY `plaintext` with Zstd Fastest and seal directly under `master`.
-/// Returns `(record_bytes, record_chain_sha256)`.
-pub fn seal_record_v3(
+/// Compress ONLY `plaintext` with Zstd Fastest and seal directly under `master`
+/// using the caller-supplied unique 96-bit monotonic `nonce` (IMPLEMENT-007 / A08).
+pub fn seal_record_v3_with_nonce(
     master: &[u8; 32],
     instance: &[u8; 16],
     generation: u64,
     id: &[u8],
     prev_chain: &[u8; 32],
+    nonce: [u8; 12],
     plaintext: &[u8],
 ) -> Result<(Vec<u8>, [u8; 32]), ClearError> {
     if id.is_empty() || id.len() > MAX_ID_BYTES {
@@ -149,7 +150,6 @@ pub fn seal_record_v3(
     if plaintext.len() > MAX_LOG {
         return Err(ClearError::Capacity);
     }
-    let nonce = random_bytes::<12>()?;
     let mut payload = compress_to_vec(&plaintext[..], CompressionLevel::Fastest);
 
     let mut header = Vec::with_capacity(FIXED_HEADER_LEN_V3 + id.len());
@@ -178,6 +178,20 @@ pub fn seal_record_v3(
 
     let chain = sha256(&out);
     Ok((out, chain))
+}
+
+/// Compress ONLY `plaintext` with Zstd Fastest and seal directly under `master`.
+/// Returns `(record_bytes, record_chain_sha256)`.
+pub fn seal_record_v3(
+    master: &[u8; 32],
+    instance: &[u8; 16],
+    generation: u64,
+    id: &[u8],
+    prev_chain: &[u8; 32],
+    plaintext: &[u8],
+) -> Result<(Vec<u8>, [u8; 32]), ClearError> {
+    let nonce = random_bytes::<12>()?;
+    seal_record_v3_with_nonce(master, instance, generation, id, prev_chain, nonce, plaintext)
 }
 
 /// Authenticate and optionally decompress one `CLEAR003` record.

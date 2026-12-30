@@ -20,6 +20,10 @@ ruzstd = "0.9.1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 getrandom = "0.3"
+zeroize = "1.8"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+cse-secret-region = { path = "../COSM-CSE-Guard/crates/cse-secret-region" }
 
 [profile.release]
 opt-level = 3

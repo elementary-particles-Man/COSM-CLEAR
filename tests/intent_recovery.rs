@@ -35,16 +35,20 @@ fn prepare_append_transition(
     let old_log_sha = sha256_file(&id.log_path(&store.root)).unwrap();
     let old_state_sha = sha256_file(&id.state_path(&store.root)).unwrap();
 
-    let new_log_env = encrypt_envelope(
-        &store.master_for_test(),
-        &store.instance,
-        new_gen,
-        Purpose::Log,
-        &id.bytes(),
-        new_plain,
-        true,
-    )
-    .unwrap();
+    let new_log_env = store
+        .with_key_scope(|master| {
+            encrypt_envelope(
+                master,
+                &store.instance,
+                new_gen,
+                Purpose::Log,
+                &id.bytes(),
+                new_plain,
+                true,
+            )
+        })
+        .unwrap()
+        .unwrap();
     let new_log_sha = hex_encode(&sha256(&new_log_env));
     let new_state = LogState {
         kind: id.kind.as_str().into(),
@@ -63,16 +67,20 @@ fn prepare_append_transition(
         tail_chain: String::new(),
         cumulative_expanded_bytes: 0,
     };
-    let new_state_env = encrypt_envelope(
-        &store.master_for_test(),
-        &store.instance,
-        new_gen,
-        Purpose::State,
-        &id.bytes(),
-        &serde_json::to_vec(&new_state).unwrap(),
-        false,
-    )
-    .unwrap();
+    let new_state_env = store
+        .with_key_scope(|master| {
+            encrypt_envelope(
+                master,
+                &store.instance,
+                new_gen,
+                Purpose::State,
+                &id.bytes(),
+                &serde_json::to_vec(&new_state).unwrap(),
+                false,
+            )
+        })
+        .unwrap()
+        .unwrap();
     let new_state_sha = hex_encode(&sha256(&new_state_env));
 
     let intent = IntentRecord {
@@ -95,16 +103,20 @@ fn prepare_append_transition(
         new_tail_chain: None,
         new_record_sha256: None,
     };
-    let intent_env = encrypt_envelope(
-        &store.master_for_test(),
-        &store.instance,
-        new_gen,
-        Purpose::Intent,
-        &id.bytes(),
-        &serde_json::to_vec(&intent).unwrap(),
-        false,
-    )
-    .unwrap();
+    let intent_env = store
+        .with_key_scope(|master| {
+            encrypt_envelope(
+                master,
+                &store.instance,
+                new_gen,
+                Purpose::Intent,
+                &id.bytes(),
+                &serde_json::to_vec(&intent).unwrap(),
+                false,
+            )
+        })
+        .unwrap()
+        .unwrap();
     PreparedTransition {
         new_log_env,
         new_state_env,
@@ -266,16 +278,20 @@ fn recovery_empty_to_empty_refresh_updates_state_only() {
         tail_chain: hex_encode(&record_v3::ZERO_CHAIN),
         cumulative_expanded_bytes: 0,
     };
-    let new_state_env = encrypt_envelope(
-        &store.master_for_test(),
-        &store.instance,
-        3,
-        Purpose::State,
-        &id.bytes(),
-        &serde_json::to_vec(&new_state).unwrap(),
-        false,
-    )
-    .unwrap();
+    let new_state_env = store
+        .with_key_scope(|master| {
+            encrypt_envelope(
+                master,
+                &store.instance,
+                3,
+                Purpose::State,
+                &id.bytes(),
+                &serde_json::to_vec(&new_state).unwrap(),
+                false,
+            )
+        })
+        .unwrap()
+        .unwrap();
     let new_state_sha = hex_encode(&sha256(&new_state_env));
     let intent = IntentRecord {
         kind: "refresh".into(),
@@ -297,16 +313,20 @@ fn recovery_empty_to_empty_refresh_updates_state_only() {
         new_tail_chain: None,
         new_record_sha256: None,
     };
-    let intent_env = encrypt_envelope(
-        &store.master_for_test(),
-        &store.instance,
-        3,
-        Purpose::Intent,
-        &id.bytes(),
-        &serde_json::to_vec(&intent).unwrap(),
-        false,
-    )
-    .unwrap();
+    let intent_env = store
+        .with_key_scope(|master| {
+            encrypt_envelope(
+                master,
+                &store.instance,
+                3,
+                Purpose::Intent,
+                &id.bytes(),
+                &serde_json::to_vec(&intent).unwrap(),
+                false,
+            )
+        })
+        .unwrap()
+        .unwrap();
     // Log matches BOTH old and new (0 bytes); state is old; no tmp_log needed
     fs::write(id.tmp_state_path(&root, 3), &new_state_env).unwrap();
     fs::write(id.intent_path(&root), &intent_env).unwrap();
