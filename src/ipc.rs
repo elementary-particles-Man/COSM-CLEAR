@@ -207,9 +207,21 @@ pub fn windows_pipe_name(store_root: &Path) -> String {
 struct ServerState {
     store: ClearStore,
     exec_lock: Mutex<()>,
+    scheduler: Mutex<crate::coalesce::CoalescingScheduler>,
     active_conns: AtomicUsize,
     waiting_header_bytes: AtomicUsize,
     _store_lock: StoreLock,
+}
+
+fn flush_scheduler(state: &Arc<ServerState>) -> Result<Vec<(Receipt, Duration)>, ClearError> {
+    let mut sched = state
+        .scheduler
+        .lock()
+        .map_err(|_| ClearError::Busy)?;
+    if sched.pending_count() == 0 {
+        return Ok(Vec::new());
+    }
+    sched.flush(&state.store)
 }
 
 fn handle_connection<S: Read + Write>(
@@ -303,6 +315,11 @@ fn handle_connection<S: Read + Write>(
 
     match req.method.as_str() {
         "append" => {
+            // B07: Flush pending coalesced ops first to preserve strict CAS & ordering.
+            if let Err(e) = flush_scheduler(state) {
+                let _ = write_response(stream, &IpcResponse::err(e));
+                return;
+            }
             // Both admin and service may append
             if req.body_len > MAX_APPEND {
                 let _ = write_response(stream, &IpcResponse::err(ClearError::Capacity));
@@ -365,7 +382,108 @@ fn handle_connection<S: Read + Write>(
                 }
             }
         }
+        "append_async" => {
+            // B01: Coalesced async admission over product IPC (returns non-durable PendingTicket).
+            if req.body_len > MAX_APPEND {
+                let _ = write_response(stream, &IpcResponse::err(ClearError::Capacity));
+                return;
+            }
+            let (Some(kind_s), Some(name_s), Some(expected), Some(op_id)) = (
+                req.kind.as_deref(),
+                req.name.as_deref(),
+                req.expected_generation,
+                req.operation_id.as_deref(),
+            ) else {
+                let _ = write_response(
+                    stream,
+                    &IpcResponse::err(ClearError::InvalidArgument("missing append_async args".into())),
+                );
+                return;
+            };
+            let id = match Kind::parse(kind_s).and_then(|k| CanonicalId::new(k, name_s.as_bytes()))
+            {
+                Ok(i) => i,
+                Err(e) => {
+                    let _ = write_response(stream, &IpcResponse::err(e));
+                    return;
+                }
+            };
+            if write_response(stream, &IpcResponse::ok_ready()).is_err() {
+                return;
+            }
+            set_read_timeout(stream, Some(BODY_IDLE_TIMEOUT));
+            let mut body = if req.body_len == 0 {
+                Vec::new()
+            } else {
+                match read_frame_with_deadline(stream, req.body_len, BODY_TOTAL_TIMEOUT) {
+                    Ok(b) if b.len() == req.body_len => b,
+                    _ => {
+                        let _ = write_response(
+                            stream,
+                            &IpcResponse::err(ClearError::Io("body read failed".into())),
+                        );
+                        return;
+                    }
+                }
+            };
+            let res = {
+                let mut sched = match state.scheduler.lock() {
+                    Ok(s) => s,
+                    Err(_) => {
+                        zeroize_bytes(&mut body);
+                        let _ = write_response(stream, &IpcResponse::err(ClearError::Busy));
+                        return;
+                    }
+                };
+                match sched.submit_async(&state.store, &id, &body, expected, op_id, &req.auth_uid) {
+                    Ok(ticket) => Ok(ticket),
+                    Err(ClearError::Capacity) if sched.pending_count() > 0 => {
+                        // B05: Capacity flush before retrying admission.
+                        if let Err(e) = sched.flush(&state.store) {
+                            Err(e)
+                        } else {
+                            sched.stats.capacity_flushes += 1;
+                            sched.submit_async(&state.store, &id, &body, expected, op_id, &req.auth_uid)
+                        }
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+            zeroize_bytes(&mut body);
+            match res {
+                Ok(ticket) => {
+                    let _ = write_response(
+                        stream,
+                        &IpcResponse::ok_result(serde_json::to_value(ticket).unwrap()),
+                    );
+                }
+                Err(e) => {
+                    let _ = write_response(stream, &IpcResponse::err(e));
+                }
+            }
+        }
+        "flush" => {
+            match flush_scheduler(state) {
+                Ok(results) => {
+                    let receipts: Vec<_> = results.into_iter().map(|(r, _)| r).collect();
+                    let stats = state.scheduler.lock().ok().map(|s| s.stats.clone());
+                    let val = serde_json::json!({
+                        "flushed": receipts.len(),
+                        "receipts": receipts,
+                        "stats": stats,
+                    });
+                    let _ = write_response(stream, &IpcResponse::ok_result(val));
+                }
+                Err(e) => {
+                    let _ = write_response(stream, &IpcResponse::err(e));
+                }
+            }
+        }
         "export" => {
+            if let Err(e) = flush_scheduler(state) {
+                let _ = write_response(stream, &IpcResponse::err(e));
+                return;
+            }
             if !is_admin {
                 let _ = write_response(stream, &IpcResponse::err(ClearError::AuthFailed));
                 return;
@@ -420,6 +538,10 @@ fn handle_connection<S: Read + Write>(
         "refresh" | "zeroize" => {
             if !is_admin {
                 let _ = write_response(stream, &IpcResponse::err(ClearError::AuthFailed));
+                return;
+            }
+            if let Err(e) = flush_scheduler(state) {
+                let _ = write_response(stream, &IpcResponse::err(e));
                 return;
             }
             let (Some(kind_s), Some(name_s), Some(expected), Some(op_id)) = (
@@ -665,6 +787,11 @@ fn handle_connection<S: Read + Write>(
                 let _ = write_response(stream, &IpcResponse::err(ClearError::AuthFailed));
                 return;
             }
+            // B07: Flush pending operations before revoking credentials.
+            if let Err(e) = flush_scheduler(state) {
+                let _ = write_response(stream, &IpcResponse::err(e));
+                return;
+            }
             let target_kind = if req.method == "users_remove" {
                 "admin"
             } else {
@@ -712,12 +839,25 @@ fn handle_connection<S: Read + Write>(
 
 #[cfg(unix)]
 pub fn serve_unix(store_root: &Path, wrap_secret: &[u8; 32]) -> Result<(), ClearError> {
+    serve_unix_with_config(
+        store_root,
+        wrap_secret,
+        crate::coalesce::CoalesceConfig::default(),
+    )
+}
+
+#[cfg(unix)]
+pub fn serve_unix_with_config(
+    store_root: &Path,
+    wrap_secret: &[u8; 32],
+    coalesce_config: crate::coalesce::CoalesceConfig,
+) -> Result<(), ClearError> {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
 
     let store_lock = StoreLock::acquire(store_root)?;
     let store = ClearStore::open(store_root, wrap_secret)?;
-    // Run Rev.3 §5 recovery on startup before serving any requests.
+    // Run Rev.3/Rev.4 recovery on startup before serving any requests.
     let _report = store.recover_intents()?;
 
     let socket = ipc_socket_path(store_root);
@@ -731,10 +871,28 @@ pub fn serve_unix(store_root: &Path, wrap_secret: &[u8; 32]) -> Result<(), Clear
     let state = Arc::new(ServerState {
         store,
         exec_lock: Mutex::new(()),
+        scheduler: Mutex::new(crate::coalesce::CoalescingScheduler::new(coalesce_config)),
         active_conns: AtomicUsize::new(0),
         waiting_header_bytes: AtomicUsize::new(0),
         _store_lock: store_lock,
     });
+
+    // B06: Background timer thread triggers time-based flush even with zero new requests.
+    {
+        let st = Arc::clone(&state);
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(10));
+            if let Ok(_guard) = st.exec_lock.try_lock() {
+                if let Ok(mut sched) = st.scheduler.lock() {
+                    if sched.should_flush_time() {
+                        if sched.flush(&st.store).is_ok() {
+                            sched.stats.time_flushes += 1;
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     for incoming in listener.incoming() {
         let mut stream: UnixStream = match incoming {
@@ -1040,6 +1198,9 @@ pub fn serve_windows(store_root: &Path, wrap_secret: &[u8; 32]) -> Result<(), Cl
     let state = Arc::new(ServerState {
         store,
         exec_lock: Mutex::new(()),
+        scheduler: Mutex::new(crate::coalesce::CoalescingScheduler::new(
+            crate::coalesce::CoalesceConfig::default(),
+        )),
         active_conns: AtomicUsize::new(0),
         waiting_header_bytes: AtomicUsize::new(0),
         _store_lock: store_lock,

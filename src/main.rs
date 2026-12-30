@@ -246,8 +246,15 @@ fn main() {
         }
         "serve" => {
             let mut wrap_secret = read_secret_arg(&args, "--wrap-secret-file");
+            let coalesce_bytes = arg_value(&args, "--coalesce-bytes")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(coalesce::DEFAULT_COALESCE_BYTES);
+            let coalesce_delay_ms = arg_value(&args, "--coalesce-delay-ms")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(coalesce::DEFAULT_COALESCE_DELAY_MS);
+            let cfg = coalesce::CoalesceConfig::with_params(coalesce_bytes, coalesce_delay_ms);
             #[cfg(unix)]
-            let res = ipc::serve_unix(&store_path, &wrap_secret);
+            let res = ipc::serve_unix_with_config(&store_path, &wrap_secret, cfg);
             #[cfg(windows)]
             let res = ipc::serve_windows(&store_path, &wrap_secret);
             zeroize_bytes(&mut wrap_secret);
