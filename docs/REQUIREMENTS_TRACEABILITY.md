@@ -5,7 +5,7 @@
 | CLEAR002 v2 封緘（magic/version/用途/instance/ID長/展開長/暗号文長/salt/nonce、BE、ヘッダAAD） | `src/lib.rs` `encrypt_envelope` / `parse_header` (`checked_add`・instance/ID長検証) | `tests/acceptance.rs` / `src/lib.rs` | PASS |
 | HKDF-SHA256 用途・instance・正規ID区別 | `derive_key` | 往復・クロスログAAD転用拒否 | PASS |
 | AES-256-GCM（96bit nonce, 128bit tag, ヘッダ AAD） | `Aes256Gcm` + `decrypt_envelope_checked` | 改変検出・クロスログ転用拒否 | PASS |
-| 標準 Zstd 単一フレーム、辞書なし、余剰データ拒否、window上限検査 | `ruzstd 0.9.1` `CompressionLevel::Fastest`（Default 未実装）+ `check_zstd_window_limit` | `standard_zstd_bidirectional_interop`（実 `zstd` CLI 双方向互換） | PASS（Fastest 採用は未承認候補） |
+| 標準 Zstd 単一フレーム、辞書なし、余剰データ拒否、window上限検査 | `ruzstd 0.9.1` `CompressionLevel::Fastest` + `check_zstd_window_limit` | `standard_zstd_bidirectional_interop`（実 `zstd` CLI 双方向互換） | **PASS（ADMIN承認済み）** |
 | JSON 重複キー拒否・未知フィールド拒否 | `reject_duplicate_json_keys` + `#[serde(deny_unknown_fields)]` | `duplicate_json_keys_rejected` | PASS |
 | 正規ログID（kind u8, name_len u32 BE, UTF-8 name 1〜100） | `CanonicalId` | `InvalidId` / 名前空間独立性 | PASS |
 | 領域構造 keys/master.wrap, keys/recovery.pkg, control/users.AES, logs/{mcp,process}/id-<hex>.{AES,state.AES,intent.AES} | `ClearStore::init_with_secrets`（ステージング + no-replace 公開） | `init_staging_and_recover_contract` | PASS |
@@ -23,6 +23,6 @@
 | Linux UDS IPC（長さ付きフレーム、同時接続8、ヘッダ4KiB、待機32KiB、認証5s、認証前本文禁止、0600、flock排他） | `src/ipc.rs` `serve_unix` / `ipc_call` | `unix_ipc_and_cli_e2e_auth_and_limits` | PASS |
 | Windows Named Pipe IPC | `src/ipc.rs` `serve_windows` / `win_pipe` | クロスビルドのみ（Windows実機未試験） | PARTIAL（実機未検証） |
 | Windows durable ACK | `DURABLE_ACK_SUPPORTED = false` on Windows | — | 未成立（Rev.3 §5 準拠で提供不可） |
-| 容量上限案（1GiB/ログ, 64MiB/追記, 2GiB/封緘, 16KiB/制御, 4MiB/資格, 4096資格） | `src/lib.rs` 定数（未承認の設計上限案として明記） | 実装済み | 未承認（候補値） |
-| IPC バイナリフレーム詳細 | `[u32 BE len][payload]` + JSON ヘッダ（P0 未固定の候補） | 実通信試験済み | 未承認（候補契約） |
-| 実機電源断試験 | 未実施 | — | NOT_RUN |
+| 容量上限案（1GiB/ログ, 64MiB/追記, 2GiB/封緘, 16KiB/制御, 4MiB/資格, 4096資格, 4096ログ） | `src/lib.rs` 定数（`MAX_LOGS` 新規作成時チェック含む） | 64KiB〜64MiB 実測済み（`HWM=135,984 kB` @ 64MiB） | 未承認（決裁事項） |
+| IPC バイナリフレーム詳細 | `[u32 BE len][payload]` + JSON ヘッダ | 実 UDS・12接続中4件 `BUSY`・過大ヘッダ拒否 PASS | 未承認（決裁事項） |
+| 実機電源断試験 | 未実施（SIGKILL相当のクラッシュ再起動復旧のみ PASS） | `R3_E2E_SIM_CALLER_SIGKILL_RECOVERY` | NOT_RUN（実機電源断） |

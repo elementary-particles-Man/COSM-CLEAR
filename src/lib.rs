@@ -1560,6 +1560,9 @@ impl ClearStore {
                 }
                 return Err(ClearError::Integrity);
             }
+            if self.count_logs()? >= MAX_LOGS {
+                return Err(ClearError::Capacity);
+            }
         }
 
         let (old_state, old_content, old_log_sha, old_state_sha) = if state_exists || log_exists {
@@ -2087,6 +2090,43 @@ impl ClearStore {
         Ok(())
     }
 
+    fn count_logs(&self) -> Result<usize, ClearError> {
+        let mut count = 0usize;
+        for kind in [Kind::Mcp, Kind::Process] {
+            let dir = self.root.join("logs").join(kind.as_str());
+            if !dir.exists() {
+                continue;
+            }
+            for entry in fs::read_dir(&dir).map_err(|e| ClearError::Io(e.to_string()))? {
+                if let Ok(ent) = entry {
+                    let name = ent.file_name();
+                    if let Some(s) = name.to_str() {
+                        if s.starts_with("id-") && s.ends_with(".state.AES") {
+                            count += 1;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(count)
+    }
+
+    fn mark_users_quarantined(&self, reason: &str) -> Result<(), ClearError> {
+        let marker = self.users_quarantine_path();
+        let dir = marker.parent().unwrap();
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&marker)
+            .map_err(|e| ClearError::Io(e.to_string()))?;
+        f.write_all(reason.as_bytes())
+            .map_err(|e| ClearError::Io(e.to_string()))?;
+        f.sync_all().map_err(|e| ClearError::Io(e.to_string()))?;
+        fsync_dir(dir)?;
+        Ok(())
+    }
+
     fn recover_users_intent(&self, report: &mut RecoveryReport) -> Result<(), ClearError> {
         let intent_path = self.users_intent_path();
         if !intent_path.exists() {
@@ -2097,8 +2137,7 @@ impl ClearStore {
         let bytes = match fs::read(&intent_path) {
             Ok(b) => b,
             Err(_) => {
-                let _ = fs::write(self.users_quarantine_path(), b"users intent read failed");
-                let _ = fsync_dir(control_dir);
+                let _ = self.mark_users_quarantined("users intent read failed");
                 report.quarantined.push("control/users".into());
                 return Ok(());
             }
@@ -2112,8 +2151,7 @@ impl ClearStore {
         ) {
             Ok(v) => v,
             Err(_) => {
-                let _ = fs::write(self.users_quarantine_path(), b"users intent auth failed");
-                let _ = fsync_dir(control_dir);
+                let _ = self.mark_users_quarantined("users intent auth failed");
                 report.quarantined.push("control/users".into());
                 return Ok(());
             }
@@ -2125,15 +2163,13 @@ impl ClearStore {
             }
             Err(_) => {
                 zeroize_bytes(&mut plain);
-                let _ = fs::write(self.users_quarantine_path(), b"users intent json invalid");
-                let _ = fsync_dir(control_dir);
+                let _ = self.mark_users_quarantined("users intent json invalid");
                 report.quarantined.push("control/users".into());
                 return Ok(());
             }
         };
         if info.generation != intent.new_generation || intent.kind != "users" {
-            let _ = fs::write(self.users_quarantine_path(), b"users intent mismatch");
-            let _ = fsync_dir(control_dir);
+            let _ = self.mark_users_quarantined("users intent mismatch");
             report.quarantined.push("control/users".into());
             return Ok(());
         }
@@ -2149,8 +2185,7 @@ impl ClearStore {
         } else if cur_sha == intent.old_state_sha256 {
             let tmp_sha = sha256_file(&tmp_path)?;
             if tmp_sha != intent.new_state_sha256 {
-                let _ = fs::write(self.users_quarantine_path(), b"users tmp invalid");
-                let _ = fsync_dir(control_dir);
+                let _ = self.mark_users_quarantined("users tmp invalid");
                 report.quarantined.push("control/users".into());
                 return Ok(());
             }
@@ -2161,8 +2196,7 @@ impl ClearStore {
             fsync_dir(control_dir)?;
             report.committed.push("control/users".into());
         } else {
-            let _ = fs::write(self.users_quarantine_path(), b"users hash mismatch");
-            let _ = fsync_dir(control_dir);
+            let _ = self.mark_users_quarantined("users hash mismatch");
             report.quarantined.push("control/users".into());
         }
         Ok(())

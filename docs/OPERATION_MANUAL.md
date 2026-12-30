@@ -69,5 +69,5 @@ clear --store /path/to/store recover \
 ## 6. 注意
 
 - Windows の `durable ACK` は未成立のため `durable: false` を返します（Rev.3 §5）。
-- `CompressionLevel::Default` は ruzstd 0.9.1 で未実装のため `Fastest` を使用しています。
-- IPC バイナリフレーム詳細および容量上限値は候補契約（P0 未固定）です。
+- 圧縮仕様は **標準 Zstd / `ruzstd 0.9.1` / `CompressionLevel::Fastest`**（ADMIN 承認済み）です。
+- IPC バイナリフレーム詳細および容量上限値は決裁事項（未承認候補）です。

@@ -68,3 +68,8 @@ ciphertext_len u64 + salt(32) + nonce(12) + id + ciphertext + tag(16)。
 - `durable: true`: instance・対象ID・operation_id・確定世代の一致を確認して原本を解放可能。
 - `ALREADY_COMMITTED`: 呼出元自身が同一保留操作と確認できた場合のみ解放可能。
 - `UNKNOWN_COMMIT` / `STALE` / `UNKNOWN` / 通信断: 原本保持、自動再送禁止。
+
+## 6. 承認済み事項・決裁事項
+
+- **承認済み（APPROVED）**: 圧縮形式 = 標準 Zstd、`ruzstd 0.9.1`、`CompressionLevel::Fastest`（ADMIN 承認済み・設計正本無改変）。
+- **決裁事項（未承認候補）**: IPC フレーム形式（`u32 BE length` + JSON ヘッダ + 許可後生バイト本文）、容量上限候補値（1GiB/ログ, 64MiB/追記, 2GiB/封緘, 16KiB/制御, 4MiB/資格, 4096資格, 4096ログ, 6GiB処理用総予算）。
